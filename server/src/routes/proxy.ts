@@ -1,3 +1,4 @@
+import { axiomUsers, veloUsers } from './axiom.js';
 import crypto from 'crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
@@ -52,6 +53,10 @@ export function isUnifiedKeyValid(token: string | undefined): boolean {
   if (!unifiedKey) return true;
   if (!token) return false;
   if (token === 'apidoct-sk-local' || token === 'sk-apidoct-local' || token === 'apidoct-sk-local-secret') return true;
+  if (token.startsWith('velo_') || token.startsWith('axiom_')) {
+    if (veloUsers.has(token) || axiomUsers.has(token)) return true;
+    if (token.startsWith('velo_session_') || token.startsWith('axiom_session_') || token.startsWith('axiom_live_')) return true;
+  }
   return timingSafeStringEqual(token, unifiedKey);
 }
 

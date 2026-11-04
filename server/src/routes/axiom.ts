@@ -16,7 +16,23 @@ export interface AxiomUserSession {
   createdAt: string;
 }
 
-const axiomUsers = new Map<string, AxiomUserSession>();
+export const axiomUsers = new Map<string, AxiomUserSession>();
+
+// Velo Code user licenses and usage tracking (Completely separate DB & table from Axiom)
+export interface VeloUserSession {
+  token: string;
+  userId: string;
+  email: string;
+  name?: string;
+  avatarUrl?: string;
+  tier: 'free' | 'pro' | 'ultra';
+  dailyLimit: number;
+  requestsToday: number;
+  lastReset: string;
+  createdAt: string;
+}
+
+export const veloUsers = new Map<string, VeloUserSession>();
 
 // Master Admin Key
 export const MASTER_ADMIN_KEY = 'axiom_admin_master_secret_' + crypto.createHash('sha256').update('apidoct-admin').digest('hex').slice(0, 16);
@@ -349,6 +365,35 @@ async function initSupabaseSync() {
         }
       }
       console.log(`[Supabase] Successfully loaded ${users.length} users into Axiom auth cache.`);
+    }
+
+    // 2. Sync Velo Code users from velo_users table
+    const resVelo = await fetch(`${supabaseUrl}/rest/v1/velo_users?select=*`, {
+      headers: {
+        'apikey': serviceKey,
+        'Authorization': `Bearer ${serviceKey}`
+      }
+    });
+    if (resVelo.ok) {
+      const vUsers = await resVelo.json() as Array<any>;
+      for (const u of vUsers) {
+        if ((u.api_key || u.id) && u.email) {
+          const key = u.api_key || `velo_user_${u.id}`;
+          veloUsers.set(key, {
+            token: key,
+            userId: u.id,
+            email: u.email,
+            name: u.full_name || u.email.split('@')[0],
+            avatarUrl: u.avatar_url,
+            tier: (u.plan as any) || 'free',
+            dailyLimit: u.plan === 'pro' || u.plan === 'ultra' ? 20000 : 100,
+            requestsToday: u.requests_today || 0,
+            lastReset: getTodayString(),
+            createdAt: u.created_at || new Date().toISOString()
+          });
+        }
+      }
+      console.log(`[Supabase] Successfully loaded ${vUsers.length} users into Velo auth cache.`);
     }
   } catch (e) {
     console.warn('[Supabase] Initial sync skipped:', e);
@@ -934,7 +979,10 @@ function verifyIpAntiAbuse(deviceId?: string, ip?: string): boolean {
   return true;
 }
 
-async function syncWithSupabase(user: { id: string; email: string; name: string; avatarUrl?: string; tier: 'free' | 'pro' }) {
+async function syncWithSupabase(
+  user: { id: string; email: string; name: string; avatarUrl?: string; tier: 'free' | 'pro' | 'ultra' },
+  app: 'axiom' | 'velo' = 'axiom'
+) {
   try {
     await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
       method: 'POST',
@@ -954,22 +1002,44 @@ async function syncWithSupabase(user: { id: string; email: string; name: string;
       })
     });
 
-    await fetch(`${SUPABASE_URL}/rest/v1/axiom_users`, {
-      method: 'POST',
-      headers: {
-        'apikey': SUPABASE_SERVICE_KEY,
-        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=merge-duplicates'
-      },
-      body: JSON.stringify({
-        id: user.id,
-        email: user.email,
-        api_key: 'ax_' + crypto.randomBytes(16).toString('hex'),
-        tier: user.tier,
-        daily_limit: user.tier === 'pro' ? 20000 : 500
-      })
-    });
+    if (app === 'velo') {
+      await fetch(`${SUPABASE_URL}/rest/v1/velo_users`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_SERVICE_KEY,
+          'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates'
+        },
+        body: JSON.stringify({
+          id: user.id,
+          email: user.email,
+          full_name: user.name,
+          avatar_url: user.avatarUrl || 'https://avatars.githubusercontent.com/u/1',
+          plan: user.tier,
+          api_key: 'velo_key_' + crypto.randomBytes(16).toString('hex'),
+          requests_today: 0,
+          updated_at: new Date().toISOString()
+        })
+      });
+    } else {
+      await fetch(`${SUPABASE_URL}/rest/v1/axiom_users`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_SERVICE_KEY,
+          'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates'
+        },
+        body: JSON.stringify({
+          id: user.id,
+          email: user.email,
+          api_key: 'ax_' + crypto.randomBytes(16).toString('hex'),
+          tier: user.tier,
+          daily_limit: user.tier === 'pro' ? 20000 : 500
+        })
+      });
+    }
   } catch (err) {
     console.error('[Supabase Sync Error]', err);
   }
@@ -1151,7 +1221,7 @@ axiomRouter.get('/auth/clerk-callback', async (req: Request, res: Response) => {
 
 // 5. Universal Clerk-Supabase Auth Sync Endpoint (Used by Velo Code & Web App)
 axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => {
-  const { email, name, avatarUrl, clerkId } = req.body || {};
+  const { email, name, avatarUrl, clerkId, app = 'axiom' } = req.body || {};
   const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const deviceId = req.body?.deviceId || ('dev_' + clientIp);
 
@@ -1162,7 +1232,7 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
   }
 
   const userId = clerkId || ('usr_' + crypto.randomBytes(8).toString('hex'));
-  const userEmail = email || 'user@axiom.ai';
+  const userEmail = email || (app === 'velo' ? 'user@velocode.ide' : 'user@axiom.ai');
   const userName = name || userEmail.split('@')[0];
   const tier: 'pro' | 'free' = (userEmail.includes('khanmuhammadkolachi') || userEmail.includes('admin')) ? 'pro' : 'free';
 
@@ -1174,19 +1244,36 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
     tier
   };
 
-  const token = 'axiom_session_' + crypto.randomBytes(24).toString('hex');
-  axiomUsers.set(token, {
-    token,
-    userId: user.id,
-    email: user.email,
-    tier: user.tier,
-    dailyLimit: tier === 'pro' ? 20000 : 500,
-    requestsToday: 0,
-    lastReset: getTodayString(),
-    createdAt: new Date().toISOString()
-  });
+  const isVelo = app === 'velo';
+  const token = (isVelo ? 'velo_session_' : 'axiom_session_') + crypto.randomBytes(24).toString('hex');
 
-  syncWithSupabase(user);
+  if (isVelo) {
+    veloUsers.set(token, {
+      token,
+      userId: user.id,
+      email: user.email,
+      name: user.name,
+      avatarUrl: user.avatarUrl,
+      tier: user.tier,
+      dailyLimit: tier === 'pro' ? 20000 : 100,
+      requestsToday: 0,
+      lastReset: getTodayString(),
+      createdAt: new Date().toISOString()
+    });
+    void syncWithSupabase(user, 'velo');
+  } else {
+    axiomUsers.set(token, {
+      token,
+      userId: user.id,
+      email: user.email,
+      tier: user.tier,
+      dailyLimit: tier === 'pro' ? 20000 : 500,
+      requestsToday: 0,
+      lastReset: getTodayString(),
+      createdAt: new Date().toISOString()
+    });
+    void syncWithSupabase(user, 'axiom');
+  }
 
   return res.json({
     success: true,
@@ -1197,7 +1284,7 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
       name: user.name,
       avatarUrl: user.avatarUrl,
       tier: user.tier,
-      dailyLimit: tier === 'pro' ? 20000 : 500
+      dailyLimit: tier === 'pro' ? 20000 : (isVelo ? 100 : 500)
     }
   });
 });
