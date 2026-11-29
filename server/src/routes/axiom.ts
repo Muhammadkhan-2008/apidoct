@@ -1050,7 +1050,7 @@ async function syncWithSupabase(
 }
 
 // 1. DSH Auth Init
-axiomRouter.post('/auth-api/v0/dsh/auth_init', (req: Request, res: Response) => {
+axiomRouter.post(['/auth-api/v0/dsh/auth_init', '/auth-api/v0/axiom/auth_init'], (req: Request, res: Response) => {
   const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const deviceId = (req.body?.device_id || req.headers['x-device-id'] || 'device_' + clientIp) as string;
 
@@ -1088,7 +1088,7 @@ axiomRouter.post('/auth-api/v0/dsh/auth_init', (req: Request, res: Response) => 
 });
 
 // 2. DSH Auth Exchange (Polling)
-axiomRouter.post('/auth-api/v0/dsh/auth_exchange', (req: Request, res: Response) => {
+axiomRouter.post(['/auth-api/v0/dsh/auth_exchange', '/auth-api/v0/axiom/auth_exchange'], (req: Request, res: Response) => {
   const { authorize_id } = req.body || {};
   if (!authorize_id) {
     return res.json({ code: 40001, msg: 'Missing authorize_id' });
@@ -1142,7 +1142,7 @@ axiomRouter.post('/auth-api/v0/dsh/auth_exchange', (req: Request, res: Response)
 });
 
 // 3. DSH Auth Cancel
-axiomRouter.post('/auth-api/v0/dsh/auth_cancel', (req: Request, res: Response) => {
+axiomRouter.post(['/auth-api/v0/dsh/auth_cancel', '/auth-api/v0/axiom/auth_cancel'], (req: Request, res: Response) => {
   const { authorize_id } = req.body || {};
   if (authorize_id && dshPendingAuths.has(authorize_id)) {
     dshPendingAuths.set(authorize_id, {
