@@ -55,9 +55,12 @@ function getTodayString(): string {
 }
 
 function resolveSession(req: Request): AxiomUserSession | null {
-  const auth = req.headers.authorization?.replace(/^Bearer\s+/i, '') || 
-               (req.headers['x-axiom-token'] as string) ||
-               (req.query.token as string);
+  const auth = req.headers.authorization?.replace(/^Bearer\s+/i, '')?.trim() ||
+               (req.headers['x-axiom-auth-token'] as string)?.trim() ||
+               (req.headers['x-dsh-auth-token'] as string)?.trim() ||
+               (req.headers['x-axiom-token'] as string)?.trim() ||
+               (req.headers['x-api-key'] as string)?.trim() ||
+               (req.query.token as string)?.trim();
 
   if (!auth) {
     return axiomUsers.get(DEFAULT_AXIOM_TOKEN) || null;
@@ -981,7 +984,8 @@ function verifyIpAntiAbuse(deviceId?: string, ip?: string): boolean {
 
 async function syncWithSupabase(
   user: { id: string; email: string; name: string; avatarUrl?: string; tier: 'free' | 'pro' | 'ultra' },
-  app: 'axiom' | 'velo' = 'axiom'
+  app: 'axiom' | 'velo' = 'axiom',
+  issuedToken?: string
 ) {
   try {
     await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
@@ -1034,7 +1038,7 @@ async function syncWithSupabase(
         body: JSON.stringify({
           id: user.id,
           email: user.email,
-          api_key: 'ax_' + crypto.randomBytes(16).toString('hex'),
+          api_key: issuedToken || ('ax_' + crypto.randomBytes(16).toString('hex')),
           tier: user.tier,
           daily_limit: user.tier === 'pro' ? 20000 : 500
         })
@@ -1180,7 +1184,7 @@ axiomRouter.get('/auth/clerk-callback', async (req: Request, res: Response) => {
     createdAt: new Date().toISOString()
   });
 
-  syncWithSupabase(user);
+  syncWithSupabase(user, 'axiom', token);
 
   if (session) {
     session.status = 'success';
@@ -1260,7 +1264,7 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
       lastReset: getTodayString(),
       createdAt: new Date().toISOString()
     });
-    void syncWithSupabase(user, 'velo');
+    void syncWithSupabase(user, 'velo', token);
   } else {
     axiomUsers.set(token, {
       token,
@@ -1272,7 +1276,7 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
       lastReset: getTodayString(),
       createdAt: new Date().toISOString()
     });
-    void syncWithSupabase(user, 'axiom');
+    void syncWithSupabase(user, 'axiom', token);
   }
 
   return res.json({
@@ -1286,5 +1290,52 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
       tier: user.tier,
       dailyLimit: tier === 'pro' ? 20000 : (isVelo ? 100 : 500)
     }
+  });
+});
+
+// 6. Axiom Cloud Model Listing (GET /models for llm-deepseek-account & Axiom clients)
+axiomRouter.get('/models', (req: Request, res: Response) => {
+  const auth = req.headers.authorization?.replace(/^Bearer\s+/i, '')?.trim() ||
+               (req.headers['x-axiom-auth-token'] as string)?.trim() ||
+               (req.headers['x-dsh-auth-token'] as string)?.trim() ||
+               (req.headers['x-api-key'] as string)?.trim();
+  if (!auth) {
+    return res.status(401).json({ error: { message: 'Sign in required for Axiom Cloud models', type: 'authentication_error' } });
+  }
+  const caps = { anthropic_messages: { system_prompt_update: 'in-history', tool_update: 'addition-only' } };
+  return res.json({
+    object: 'list',
+    data: [
+      {
+        id: 'deepseek-flash',
+        name: 'Axiom Flash',
+        context_window: 1048576,
+        max_output_tokens: 16384,
+        input_modalities: ['text', 'image'],
+        output_modalities: ['text'],
+        api_capabilities: caps,
+        client_metadata: { axiom: { badge: { text: 'Fast', tone: 'info' } } }
+      },
+      {
+        id: 'deepseek-v4-pro',
+        name: 'Axiom Pro',
+        context_window: 1048576,
+        max_output_tokens: 16384,
+        input_modalities: ['text', 'image'],
+        output_modalities: ['text'],
+        api_capabilities: caps,
+        client_metadata: { axiom: { badge: { text: 'Reasoning', tone: 'success' } } }
+      },
+      {
+        id: 'auto',
+        name: 'Axiom Auto (Smart Router)',
+        context_window: 1048576,
+        max_output_tokens: 16384,
+        input_modalities: ['text', 'image'],
+        output_modalities: ['text'],
+        api_capabilities: caps,
+        client_metadata: { axiom: { badge: { text: 'Auto', tone: 'neutral' } } }
+      }
+    ]
   });
 });

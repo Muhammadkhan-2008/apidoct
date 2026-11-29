@@ -84,7 +84,11 @@ export function extractApiToken(req: Request): string | undefined {
   if (trimmed) return trimmed;
   const googleHeader = req.headers['x-goog-api-key'];
   const googleKey = Array.isArray(googleHeader) ? googleHeader[0] : googleHeader;
-  return googleKey?.trim() || undefined;
+  if (googleKey?.trim()) return googleKey.trim();
+
+  const axiomHeader = req.headers['x-axiom-auth-token'] ?? req.headers['x-dsh-auth-token'];
+  const axiomKey = Array.isArray(axiomHeader) ? axiomHeader[0] : axiomHeader;
+  return axiomKey?.trim() || undefined;
 }
 
 function quotaContextForRoute(route: RouteResult, endpoint: string): QuotaObservationContext {

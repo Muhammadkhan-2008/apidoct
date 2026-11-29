@@ -190,8 +190,7 @@ function newMessageId(): string {
 // ── Auth (shared with the OpenAI route) ─────────────────────────────────────
 function authenticate(req: Request, res: Response): boolean {
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
+  if (!isUnifiedKeyValid(token)) {
     sendError(res, 401, 'authentication_error', 'Invalid API key');
     return false;
   }
