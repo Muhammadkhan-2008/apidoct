@@ -904,6 +904,13 @@ axiomRouter.all('/auth-api/v0/users/current', handleCurrentAccountUser);
 axiomRouter.all('/api/v0/users/current', handleCurrentAccountUser);
 
 function handleUserSummary(req: Request, res: Response) {
+  const session = resolveSession(req);
+  const tier = session?.tier ?? 'pro';
+  const dailyLimit = session?.dailyLimit ?? 20000;
+  const requestsToday = session?.requestsToday ?? 0;
+  const remaining = Math.max(0, dailyLimit - requestsToday);
+  const resetDate = session?.lastReset ?? getTodayString();
+
   return res.json({
     code: 0,
     msg: 'success',
@@ -911,11 +918,18 @@ function handleUserSummary(req: Request, res: Response) {
       biz_code: 0,
       biz_data: {
         normal_wallets: [
-          { currency: 'USD', balance: '10000.00' }
+          { currency: 'USD', balance: tier === 'pro' ? '100.00' : '0.00' }
         ],
-        bonus_wallets: [
-          { currency: 'USD', balance: '20000.00' }
-        ]
+        bonus_wallets: [],
+        subscription: {
+          tier,
+          plan_label: tier === 'pro' ? 'Axiom Pro' : 'Axiom Free',
+          daily_limit: dailyLimit,
+          requests_today: requestsToday,
+          remaining,
+          reset_date: resetDate,
+          status: 'active',
+        }
       }
     }
   });
@@ -1338,4 +1352,54 @@ axiomRouter.get('/models', (req: Request, res: Response) => {
       }
     ]
   });
+});
+
+// 7. Axiom Cloud Session & Settings Sync (GET/POST /api/axiom/sessions/sync or /sessions/sync)
+const syncedSessions = new Map<string, Array<{ sessionId: string; title?: string; updatedAt: string; payload: unknown }>>();
+
+async function syncSessionToSupabase(userId: string, sessionId: string, title: string | undefined, payload: unknown) {
+  try {
+    await fetch(`${SUPABASE_URL}/rest/v1/axiom_sessions`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_SERVICE_KEY,
+        'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: `${userId}:${sessionId}`,
+        user_id: userId,
+        session_id: sessionId,
+        title: title || 'Untitled Session',
+        payload,
+        updated_at: new Date().toISOString(),
+      }),
+    });
+  } catch {
+    // Graceful best-effort cloud persistence alongside in-memory store
+  }
+}
+
+axiomRouter.get('/sessions/sync', (req: Request, res: Response) => {
+  const session = resolveSession(req);
+  if (!session) return res.status(401).json({ error: 'Unauthorized Axiom session' });
+  const items = syncedSessions.get(session.userId) || [];
+  return res.json({ success: true, userId: session.userId, sessions: items });
+});
+
+axiomRouter.post('/sessions/sync', (req: Request, res: Response) => {
+  const session = resolveSession(req);
+  if (!session) return res.status(401).json({ error: 'Unauthorized Axiom session' });
+  const { sessionId, title, payload } = req.body || {};
+  if (!sessionId || typeof sessionId !== 'string') {
+    return res.status(400).json({ error: 'sessionId is required' });
+  }
+  const updatedAt = new Date().toISOString();
+  const list = syncedSessions.get(session.userId) || [];
+  const next = list.filter(item => item.sessionId !== sessionId);
+  next.unshift({ sessionId, title, updatedAt, payload: payload ?? {} });
+  syncedSessions.set(session.userId, next.slice(0, 100));
+  void syncSessionToSupabase(session.userId, sessionId, typeof title === 'string' ? title : undefined, payload ?? {});
+  return res.json({ success: true, sessionId, updatedAt, totalSynced: next.length });
 });
