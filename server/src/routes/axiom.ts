@@ -37,45 +37,140 @@ export const veloUsers = new Map<string, VeloUserSession>();
 // Master Admin Key
 export const MASTER_ADMIN_KEY = 'axiom_admin_master_secret_' + crypto.createHash('sha256').update('apidoct-admin').digest('hex').slice(0, 16);
 
-// Initialize default demo / root user
-const DEFAULT_AXIOM_TOKEN = 'axiom_live_pro_master_default';
-axiomUsers.set(DEFAULT_AXIOM_TOKEN, {
-  token: DEFAULT_AXIOM_TOKEN,
-  userId: 'usr_axiom_master',
-  email: 'khanmuhammadkolachi390@gmail.com',
-  tier: 'pro',
-  dailyLimit: 20000,
-  requestsToday: 12,
-  lastReset: new Date().toISOString().slice(0, 10),
-  createdAt: new Date().toISOString(),
-});
-
 function getTodayString(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function resolveSession(req: Request): AxiomUserSession | null {
+export function extractSessionToken(req: Request): string | null {
   const auth = req.headers.authorization?.replace(/^Bearer\s+/i, '')?.trim() ||
                (req.headers['x-axiom-auth-token'] as string)?.trim() ||
                (req.headers['x-dsh-auth-token'] as string)?.trim() ||
                (req.headers['x-axiom-token'] as string)?.trim() ||
                (req.headers['x-api-key'] as string)?.trim() ||
                (req.query.token as string)?.trim();
+  return auth || null;
+}
 
-  if (!auth) {
-    return axiomUsers.get(DEFAULT_AXIOM_TOKEN) || null;
+function normalizeReset<T extends { requestsToday: number; lastReset: string }>(session: T): T {
+  const today = getTodayString();
+  if (session.lastReset !== today) {
+    session.requestsToday = 0;
+    session.lastReset = today;
   }
+  return session;
+}
 
+function resolveSession(req: Request): AxiomUserSession | null {
+  const auth = extractSessionToken(req);
+  if (!auth) return null;
   const session = axiomUsers.get(auth);
-  if (session) {
-    const today = getTodayString();
-    if (session.lastReset !== today) {
-      session.requestsToday = 0;
-      session.lastReset = today;
+  return session ? normalizeReset(session) : null;
+}
+
+export async function verifyAndHydrateUserToken(token: string | undefined): Promise<{ kind: 'axiom'; session: AxiomUserSession } | { kind: 'velo'; session: VeloUserSession } | null> {
+  if (!token) return null;
+  const cachedAxiom = axiomUsers.get(token);
+  if (cachedAxiom) return { kind: 'axiom', session: normalizeReset(cachedAxiom) };
+  const cachedVelo = veloUsers.get(token);
+  if (cachedVelo) return { kind: 'velo', session: normalizeReset(cachedVelo) };
+
+  // Cold-start hydration from Supabase so valid issued tokens survive server restarts
+  try {
+    const axRes = await fetch(`${SUPABASE_URL}/rest/v1/axiom_users?api_key=eq.${encodeURIComponent(token)}&limit=1`, {
+      headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` },
+    });
+    if (axRes.ok) {
+      const rows = (await axRes.json()) as any[];
+      const row = Array.isArray(rows) ? rows[0] : null;
+      if (row && row.api_key === token) {
+        const tier: 'free' | 'pro' = row.tier === 'pro' || row.tier === 'ultra' ? 'pro' : 'free';
+        const hydrated: AxiomUserSession = {
+          token,
+          userId: row.id,
+          email: row.email || 'user@axiom.ai',
+          tier,
+          dailyLimit: typeof row.daily_limit === 'number' && row.daily_limit > 0 ? row.daily_limit : (tier === 'pro' ? 20000 : 500),
+          requestsToday: typeof row.requests_today === 'number' && row.requests_today >= 0 ? row.requests_today : 0,
+          lastReset: getTodayString(),
+          createdAt: row.created_at || new Date().toISOString(),
+        };
+        axiomUsers.set(token, hydrated);
+        return { kind: 'axiom', session: hydrated };
+      }
     }
-    return session;
+    const veRes = await fetch(`${SUPABASE_URL}/rest/v1/velo_users?api_key=eq.${encodeURIComponent(token)}&limit=1`, {
+      headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` },
+    });
+    if (veRes.ok) {
+      const rows = (await veRes.json()) as any[];
+      const row = Array.isArray(rows) ? rows[0] : null;
+      if (row && row.api_key === token) {
+        const tier: 'free' | 'pro' | 'ultra' = row.plan === 'ultra' ? 'ultra' : row.plan === 'pro' ? 'pro' : 'free';
+        const hydrated: VeloUserSession = {
+          token,
+          userId: row.id,
+          email: row.email || 'user@velocode.ide',
+          name: row.full_name,
+          avatarUrl: row.avatar_url,
+          tier,
+          dailyLimit: tier === 'ultra' ? 50000 : tier === 'pro' ? 20000 : 100,
+          requestsToday: typeof row.requests_today === 'number' && row.requests_today >= 0 ? row.requests_today : 0,
+          lastReset: getTodayString(),
+          createdAt: row.updated_at || new Date().toISOString(),
+        };
+        veloUsers.set(token, hydrated);
+        return { kind: 'velo', session: hydrated };
+      }
+    }
+  } catch {
+    // Supabase unreachable -> fail closed
   }
   return null;
+}
+
+export async function consumeSessionQuota(
+  token: string | undefined,
+  consume: boolean,
+): Promise<{ found: false } | { found: true; allowed: false; tier: string; dailyLimit: number; requestsToday: number } | { found: true; allowed: true; tier: string; dailyLimit: number; requestsToday: number }> {
+  const resolved = await verifyAndHydrateUserToken(token);
+  if (!resolved) return { found: false };
+  const { kind, session } = resolved;
+  normalizeReset(session);
+  if (session.requestsToday >= session.dailyLimit) {
+    return { found: true, allowed: false, tier: session.tier, dailyLimit: session.dailyLimit, requestsToday: session.requestsToday };
+  }
+  if (consume) {
+    session.requestsToday += 1;
+    const table = kind === 'velo' ? 'velo_users' : 'axiom_users';
+    void fetch(`${SUPABASE_URL}/rest/v1/${table}?api_key=eq.${encodeURIComponent(session.token)}`, {
+      method: 'PATCH',
+      headers: {
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ requests_today: session.requestsToday }),
+    }).catch(() => {});
+  }
+  return { found: true, allowed: true, tier: session.tier, dailyLimit: session.dailyLimit, requestsToday: session.requestsToday };
+}
+
+async function resolveSessionAsync(req: Request): Promise<AxiomUserSession | null> {
+  const token = extractSessionToken(req);
+  if (!token) return null;
+  const resolved = await verifyAndHydrateUserToken(token);
+  if (!resolved) return null;
+  if (resolved.kind === 'axiom') return resolved.session;
+  return {
+    token: resolved.session.token,
+    userId: resolved.session.userId,
+    email: resolved.session.email,
+    tier: resolved.session.tier === 'free' ? 'free' : 'pro',
+    dailyLimit: resolved.session.dailyLimit,
+    requestsToday: resolved.session.requestsToday,
+    lastReset: resolved.session.lastReset,
+    createdAt: resolved.session.createdAt,
+  };
 }
 
 // ── COMMUNITY PLUGIN MARKETPLACE ─────────────────────────────────────────────
@@ -736,8 +831,8 @@ axiomRouter.get('/auth/callback', handleAuthCallback);
 axiomRouter.get('/callback', handleAuthCallback);
 
 // POST & GET /auth/verify & /verify
-function handleVerify(req: Request, res: Response) {
-  const session = resolveSession(req);
+async function handleVerify(req: Request, res: Response) {
+  const session = await resolveSessionAsync(req);
   if (!session) {
     return res.status(401).json({ valid: false, error: 'Invalid or expired authentication token' });
   }
@@ -761,8 +856,8 @@ axiomRouter.all('/verify', handleVerify);
 /**
  * GET /api/axiom/status
  */
-axiomRouter.get('/status', (req: Request, res: Response) => {
-  const session = resolveSession(req);
+axiomRouter.get('/status', async (req: Request, res: Response) => {
+  const session = await resolveSessionAsync(req);
   if (!session) {
     return res.status(401).json({
       authenticated: false,
@@ -837,8 +932,8 @@ axiomRouter.post('/auth/connect', (req: Request, res: Response) => {
 /**
  * POST /api/axiom/track
  */
-axiomRouter.post('/track', (req: Request, res: Response) => {
-  const session = resolveSession(req);
+axiomRouter.post('/track', async (req: Request, res: Response) => {
+  const session = await resolveSessionAsync(req);
   if (!session) {
     return res.status(401).json({ error: 'Unauthorized Axiom session' });
   }
@@ -874,12 +969,11 @@ axiomRouter.get('/admin/users', (req: Request, res: Response) => {
 
 // ── DEEPSEEK / AXIOM ACCOUNT PLATFORM & WALLET QUOTA ENDPOINTS ────────────────
 
-function handleCurrentAccountUser(req: Request, res: Response) {
-  const session = resolveSession(req) || {
-    userId: 'usr_axiom_master',
-    email: 'khanmuhammadkolachi390@gmail.com',
-    tier: 'pro'
-  };
+async function handleCurrentAccountUser(req: Request, res: Response) {
+  const session = await resolveSessionAsync(req);
+  if (!session) {
+    return res.status(401).json({ code: 40003, msg: 'Unauthorized Axiom session' });
+  }
 
   return res.json({
     code: 0,
@@ -892,8 +986,8 @@ function handleCurrentAccountUser(req: Request, res: Response) {
         mobile: '',
         mobile_number: '',
         id_profile: {
-          name: session.email.split('@')[0] + ' (Axiom Pro)',
-          picture: 'https://avatars.githubusercontent.com/u/1'
+          name: session.email.split('@')[0] + (session.tier === 'pro' ? ' (Axiom Pro)' : ' (Axiom Free)'),
+          picture: null
         }
       }
     }
@@ -903,13 +997,16 @@ function handleCurrentAccountUser(req: Request, res: Response) {
 axiomRouter.all('/auth-api/v0/users/current', handleCurrentAccountUser);
 axiomRouter.all('/api/v0/users/current', handleCurrentAccountUser);
 
-function handleUserSummary(req: Request, res: Response) {
-  const session = resolveSession(req);
-  const tier = session?.tier ?? 'pro';
-  const dailyLimit = session?.dailyLimit ?? 20000;
-  const requestsToday = session?.requestsToday ?? 0;
+async function handleUserSummary(req: Request, res: Response) {
+  const session = await resolveSessionAsync(req);
+  if (!session) {
+    return res.status(401).json({ code: 40003, msg: 'Unauthorized Axiom session' });
+  }
+  const tier = session.tier;
+  const dailyLimit = session.dailyLimit;
+  const requestsToday = session.requestsToday;
   const remaining = Math.max(0, dailyLimit - requestsToday);
-  const resetDate = session?.lastReset ?? getTodayString();
+  const resetDate = session.lastReset;
 
   return res.json({
     code: 0,
@@ -938,7 +1035,11 @@ function handleUserSummary(req: Request, res: Response) {
 axiomRouter.all('/api/v0/users/get_user_summary', handleUserSummary);
 axiomRouter.all('/auth-api/v0/users/get_user_summary', handleUserSummary);
 
-function handleUnnotifiedBonuses(req: Request, res: Response) {
+async function handleUnnotifiedBonuses(req: Request, res: Response) {
+  const session = await resolveSessionAsync(req);
+  if (!session) {
+    return res.status(401).json({ code: 40003, msg: 'Unauthorized Axiom session' });
+  }
   return res.json({
     code: 0,
     msg: 'success',
@@ -949,9 +1050,40 @@ function handleUnnotifiedBonuses(req: Request, res: Response) {
   });
 }
 
-axiomRouter.all('/api/v0/bonus/get_unnotified_bonuses', handleUnnotifiedBonuses);
-axiomRouter.all('/api/v0/bonus/user_bonus_notified', (req: Request, res: Response) => {
+async function handleBonusNotified(req: Request, res: Response) {
+  const session = await resolveSessionAsync(req);
+  if (!session) {
+    return res.status(401).json({ code: 40003, msg: 'Unauthorized Axiom session' });
+  }
   return res.json({ code: 0, msg: 'success', data: { biz_code: 0, biz_data: true } });
+}
+
+axiomRouter.all('/api/v0/users/get_unnotified_bonuses', handleUnnotifiedBonuses);
+axiomRouter.all('/api/v0/users/ack_bonus_notified', handleBonusNotified);
+axiomRouter.all('/api/v0/bonus/get_unnotified_bonuses', handleUnnotifiedBonuses);
+axiomRouter.all('/api/v0/bonus/user_bonus_notified', handleBonusNotified);
+
+axiomRouter.post('/auth-api/v0/users/logout', async (req: Request, res: Response) => {
+  const token = extractSessionToken(req);
+  if (!token) {
+    return res.status(401).json({ code: 40003, msg: 'Unauthorized Axiom session' });
+  }
+  axiomUsers.delete(token);
+  veloUsers.delete(token);
+  void fetch(`${SUPABASE_URL}/rest/v1/axiom_users?api_key=eq.${encodeURIComponent(token)}`, {
+    method: 'PATCH',
+    headers: {
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ api_key: 'revoked_' + crypto.randomBytes(12).toString('hex') }),
+  }).catch(() => {});
+  return res.json({ code: 0, msg: 'success', data: { biz_code: 0, biz_data: true } });
+});
+
+axiomRouter.post('/v1/telemetry/logs', (_req: Request, res: Response) => {
+  return res.json({ accepted: true });
 });
 
 
@@ -1035,7 +1167,7 @@ async function syncWithSupabase(
           full_name: user.name,
           avatar_url: user.avatarUrl || 'https://avatars.githubusercontent.com/u/1',
           plan: user.tier,
-          api_key: 'velo_key_' + crypto.randomBytes(16).toString('hex'),
+          api_key: issuedToken || ('velo_key_' + crypto.randomBytes(16).toString('hex')),
           requests_today: 0,
           updated_at: new Date().toISOString()
         })
@@ -1167,79 +1299,205 @@ axiomRouter.post(['/auth-api/v0/dsh/auth_cancel', '/auth-api/v0/axiom/auth_cance
   return res.json({ code: 0, msg: 'success', data: { biz_code: 0, biz_data: true } });
 });
 
-// 4. Clerk OAuth Callback Redirect Handler
-axiomRouter.get('/auth/clerk-callback', async (req: Request, res: Response) => {
-  const { authorize_id } = req.query as { authorize_id?: string };
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+const CLERK_PUBLISHABLE_KEY = process.env.CLERK_PUBLISHABLE_KEY || 'pk_test_dXNhYmxlLXJlZGZpc2gtNi5jbGVyay5hY2NvdW50cy5kZXYk';
+const CLERK_JWKS_URL = 'https://usable-redfish-6.accounts.dev/.well-known/jwks.json';
+let cachedJwks: { keys: Array<{ kid?: string; kty: string; n?: string; e?: string }> ; fetchedAt: number } | null = null;
 
-  let session: DshAuthPendingSession | undefined;
-  if (authorize_id && dshPendingAuths.has(authorize_id)) {
-    session = dshPendingAuths.get(authorize_id);
+async function getClerkJwks() {
+  if (cachedJwks && Date.now() - cachedJwks.fetchedAt < 3600_000) return cachedJwks.keys;
+  const r = await fetch(CLERK_JWKS_URL);
+  if (!r.ok) throw new Error('Failed to fetch Clerk JWKS');
+  const data = (await r.json()) as { keys?: Array<{ kid?: string; kty: string; n?: string; e?: string }> };
+  cachedJwks = { keys: data.keys || [], fetchedAt: Date.now() };
+  return cachedJwks.keys;
+}
+
+async function verifyClerkJwtSignature(jwt: string): Promise<{ sub: string; sid?: string } | null> {
+  const parts = jwt.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as { kid?: string; alg?: string };
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { sub?: string; sid?: string; exp?: number; nbf?: number };
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload.sub || (payload.exp !== undefined && payload.exp < nowSec) || (payload.nbf !== undefined && payload.nbf > nowSec + 30)) {
+    return null;
   }
+  const keys = await getClerkJwks();
+  const jwk = (header.kid ? keys.find(k => k.kid === header.kid) : keys[0]) || keys[0];
+  if (!jwk) return null;
+  const pubKey = crypto.createPublicKey({ key: jwk as any, format: 'jwk' });
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sig = Buffer.from(sigB64, 'base64url');
+  if (!verifier.verify(pubKey, sig)) return null;
+  return { sub: payload.sub, sid: payload.sid };
+}
 
-  const user = {
-    id: 'usr_' + crypto.randomBytes(8).toString('hex'),
-    email: 'khanmuhammadkolachi390@gmail.com',
-    name: 'Muhammad Khan (Axiom Pro)',
-    avatarUrl: 'https://avatars.githubusercontent.com/u/1',
-    tier: 'pro' as const
+async function fetchClerkUser(userId: string): Promise<{ id: string; email: string; name: string; avatarUrl?: string } | null> {
+  const r = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(userId)}`, {
+    headers: { Authorization: `Bearer ${CLERK_SECRET_KEY}` },
+  });
+  if (!r.ok) return null;
+  const u = (await r.json()) as any;
+  const primaryEmail = (u.email_addresses || []).find((e: any) => e.id === u.primary_email_address_id)?.email_address
+    || u.email_addresses?.[0]?.email_address;
+  if (!primaryEmail) return null;
+  const fullName = [u.first_name, u.last_name].filter(Boolean).join(' ').trim() || u.username || primaryEmail.split('@')[0];
+  return {
+    id: u.id,
+    email: primaryEmail,
+    name: fullName,
+    avatarUrl: u.image_url || undefined,
   };
+}
 
-  const token = 'axiom_live_jwt_' + crypto.randomBytes(24).toString('hex');
+async function verifyClerkSessionOrUser(opts: { clerkToken?: string; sessionId?: string; clerkId?: string }): Promise<{ id: string; email: string; name: string; avatarUrl?: string } | null> {
+  try {
+    if (opts.clerkToken) {
+      const claims = await verifyClerkJwtSignature(opts.clerkToken);
+      if (!claims) return null;
+      return await fetchClerkUser(claims.sub);
+    }
+    if (opts.sessionId) {
+      const sr = await fetch(`https://api.clerk.com/v1/sessions/${encodeURIComponent(opts.sessionId)}`, {
+        headers: { Authorization: `Bearer ${CLERK_SECRET_KEY}` },
+      });
+      if (!sr.ok) return null;
+      const sess = (await sr.json()) as { status?: string; user_id?: string };
+      if (sess.status !== 'active' || !sess.user_id) return null;
+      return await fetchClerkUser(sess.user_id);
+    }
+    if (opts.clerkId) {
+      return await fetchClerkUser(opts.clerkId);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function resolveUserTierFromSupabase(userId: string, email: string, table: 'axiom_users' | 'velo_users'): Promise<'free' | 'pro'> {
+  const allowPro = (process.env.AXIOM_PRO_EMAILS || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowPro.includes(email.toLowerCase())) return 'pro';
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}?id=eq.${encodeURIComponent(userId)}&limit=1`, {
+      headers: { apikey: SUPABASE_SERVICE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_KEY}` },
+    });
+    if (r.ok) {
+      const rows = (await r.json()) as any[];
+      const row = Array.isArray(rows) ? rows[0] : null;
+      const stored = row?.tier ?? row?.plan;
+      if (stored === 'pro' || stored === 'ultra') return 'pro';
+    }
+  } catch {
+    // Fallback to free tier
+  }
+  return 'free';
+}
+
+// 4. Clerk OAuth Callback Redirect Handler (Client verifies Clerk browser session, then posts JWT to /auth/clerk-complete)
+axiomRouter.get('/auth/clerk-callback', (req: Request, res: Response) => {
+  const authorizeId = typeof req.query.authorize_id === 'string' ? req.query.authorize_id : '';
+  const signInRedirect = `${CLERK_SIGN_IN_URL}?redirect_url=${encodeURIComponent(`https://apidoct-backend-engine.onrender.com/auth/clerk-callback?authorize_id=${authorizeId}`)}`;
+  return res.send(`<!DOCTYPE html>
+<html>
+  <head>
+    <title>Axiom Authorization</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+      .card { background: #1e293b; padding: 2.5rem; border-radius: 1rem; box-shadow: 0 10px 25px rgba(0,0,0,0.5); text-align: center; max-width: 420px; border: 1px solid #334155; }
+      h2 { margin: 0 0 0.5rem; color: #38bdf8; }
+      p { color: #94a3b8; font-size: 0.95rem; }
+    </style>
+    <script async crossorigin="anonymous" data-clerk-publishable-key="${CLERK_PUBLISHABLE_KEY}" src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js"></script>
+  </head>
+  <body>
+    <div class="card">
+      <h2 id="title">Verifying your Clerk session...</h2>
+      <p id="msg">Please wait while Axiom confirms your signed-in account.</p>
+    </div>
+    <script>
+      (async function () {
+        const authorizeId = ${JSON.stringify(authorizeId)};
+        const fallbackLogin = ${JSON.stringify(signInRedirect)};
+        const waitForClerk = async () => {
+          for (let i = 0; i < 60; i++) {
+            if (window.Clerk) return window.Clerk;
+            await new Promise(r => setTimeout(r, 100));
+          }
+          return null;
+        };
+        const clerk = await waitForClerk();
+        if (!clerk) {
+          document.getElementById('title').textContent = 'Verification Failed';
+          document.getElementById('msg').textContent = 'Could not load Clerk SDK.';
+          return;
+        }
+        await clerk.load();
+        if (!clerk.session) {
+          window.location.href = fallbackLogin;
+          return;
+        }
+        const clerkToken = await clerk.session.getToken();
+        const r = await fetch('/auth/clerk-complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ authorize_id: authorizeId, clerkToken, sessionId: clerk.session.id })
+        });
+        const data = await r.json();
+        if (!r.ok || !data.success) {
+          document.getElementById('title').textContent = 'Authorization Failed';
+          document.getElementById('msg').textContent = data.error || 'Could not verify Clerk session.';
+          return;
+        }
+        document.getElementById('title').textContent = 'Authentication Successful';
+        document.getElementById('msg').textContent = 'Signed in as ' + data.user.email + ' (' + data.user.tier.toUpperCase() + '). You can close this tab and return to Axiom.';
+        setTimeout(() => window.close(), 2500);
+      })();
+    </script>
+  </body>
+</html>`);
+});
+
+axiomRouter.post('/auth/clerk-complete', async (req: Request, res: Response) => {
+  const { authorize_id, clerkToken, sessionId } = req.body || {};
+  const verified = await verifyClerkSessionOrUser({ clerkToken, sessionId });
+  if (!verified) {
+    return res.status(401).json({ success: false, error: 'Invalid or unverified Clerk session' });
+  }
+  const tier = await resolveUserTierFromSupabase(verified.id, verified.email, 'axiom_users');
+  const token = 'axiom_live_' + crypto.randomBytes(24).toString('hex');
+  const user = { ...verified, tier };
 
   axiomUsers.set(token, {
     token,
     userId: user.id,
     email: user.email,
     tier: user.tier,
-    dailyLimit: 20000,
+    dailyLimit: tier === 'pro' ? 20000 : 500,
     requestsToday: 0,
     lastReset: getTodayString(),
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
   });
+  void syncWithSupabase(user, 'axiom', token);
 
-  syncWithSupabase(user, 'axiom', token);
-
-  if (session) {
-    session.status = 'success';
-    session.token = token;
-    session.user = user;
+  const pending = authorize_id ? dshPendingAuths.get(authorize_id) : undefined;
+  if (pending) {
+    pending.status = 'success';
+    pending.token = token;
+    pending.user = user;
   }
-
-  return res.send(`
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <title>Axiom Authorization Success</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-          .card { background: #1e293b; padding: 2.5rem; border-radius: 1rem; box-shadow: 0 10px 25px rgba(0,0,0,0.5); text-align: center; max-width: 420px; border: 1px solid #334155; }
-          .icon { font-size: 3rem; margin-bottom: 1rem; color: #10b981; }
-          h2 { margin: 0 0 0.5rem; color: #38bdf8; }
-          p { color: #94a3b8; font-size: 0.95rem; margin-bottom: 1.5rem; }
-          .badge { display: inline-block; padding: 0.25rem 0.75rem; background: #0284c7; color: white; border-radius: 9999px; font-size: 0.8rem; font-weight: 600; margin-bottom: 1rem; }
-        </style>
-      </head>
-      <body>
-        <div class="card">
-          <div class="icon">&#10003;</div>
-          <div class="badge">Axiom Pro Linked</div>
-          <h2>Authentication Successful</h2>
-          <p>Your account (<strong>${user.email}</strong>) has been verified and synced with Supabase Cloud.</p>
-          <p>You can close this tab and return to <strong>Axiom / Velo Code</strong>.</p>
-          <script>
-            setTimeout(() => { window.close(); }, 3000);
-          </script>
-        </div>
-      </body>
-    </html>
-  `);
+  return res.json({ success: true, user: { id: user.id, email: user.email, name: user.name, tier: user.tier } });
 });
 
 // 5. Universal Clerk-Supabase Auth Sync Endpoint (Used by Velo Code & Web App)
 axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => {
-  const { email, name, avatarUrl, clerkId, app = 'axiom' } = req.body || {};
+  const { clerkToken, sessionId, clerkId, app = 'axiom' } = req.body || {};
   const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const deviceId = req.body?.deviceId || ('dev_' + clientIp);
 
@@ -1249,20 +1507,16 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
     });
   }
 
-  const userId = clerkId || ('usr_' + crypto.randomBytes(8).toString('hex'));
-  const userEmail = email || (app === 'velo' ? 'user@velocode.ide' : 'user@axiom.ai');
-  const userName = name || userEmail.split('@')[0];
-  const tier: 'pro' | 'free' = (userEmail.includes('khanmuhammadkolachi') || userEmail.includes('admin')) ? 'pro' : 'free';
-
-  const user = {
-    id: userId,
-    email: userEmail,
-    name: userName,
-    avatarUrl,
-    tier
-  };
+  const verified = await verifyClerkSessionOrUser({ clerkToken, sessionId, clerkId });
+  if (!verified) {
+    return res.status(401).json({
+      error: 'Unauthorized: Valid Clerk verification (clerkToken, sessionId, or verified clerkId) is required.'
+    });
+  }
 
   const isVelo = app === 'velo';
+  const tier = await resolveUserTierFromSupabase(verified.id, verified.email, isVelo ? 'velo_users' : 'axiom_users');
+  const user = { ...verified, tier };
   const token = (isVelo ? 'velo_session_' : 'axiom_session_') + crypto.randomBytes(24).toString('hex');
 
   if (isVelo) {
@@ -1308,20 +1562,17 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
 });
 
 // 6. Axiom Cloud Model Listing (GET /models for llm-deepseek-account & Axiom clients)
-axiomRouter.get('/models', (req: Request, res: Response) => {
-  const auth = req.headers.authorization?.replace(/^Bearer\s+/i, '')?.trim() ||
-               (req.headers['x-axiom-auth-token'] as string)?.trim() ||
-               (req.headers['x-dsh-auth-token'] as string)?.trim() ||
-               (req.headers['x-api-key'] as string)?.trim();
-  if (!auth) {
-    return res.status(401).json({ error: { message: 'Sign in required for Axiom Cloud models', type: 'authentication_error' } });
+axiomRouter.get('/models', async (req: Request, res: Response) => {
+  const session = await resolveSessionAsync(req);
+  if (!session) {
+    return res.status(401).json({ error: { message: 'Valid Axiom session required for Axiom Cloud models', type: 'authentication_error' } });
   }
   const caps = { anthropic_messages: { system_prompt_update: 'in-history', tool_update: 'addition-only' } };
   return res.json({
     object: 'list',
     data: [
       {
-        id: 'deepseek-flash',
+        id: 'axiom-flash',
         name: 'Axiom Flash',
         context_window: 1048576,
         max_output_tokens: 16384,
@@ -1331,7 +1582,7 @@ axiomRouter.get('/models', (req: Request, res: Response) => {
         client_metadata: { axiom: { badge: { text: 'Fast', tone: 'info' } } }
       },
       {
-        id: 'deepseek-v4-pro',
+        id: 'axiom-pro',
         name: 'Axiom Pro',
         context_window: 1048576,
         max_output_tokens: 16384,
@@ -1381,15 +1632,15 @@ async function syncSessionToSupabase(userId: string, sessionId: string, title: s
   }
 }
 
-axiomRouter.get('/sessions/sync', (req: Request, res: Response) => {
-  const session = resolveSession(req);
+axiomRouter.get('/sessions/sync', async (req: Request, res: Response) => {
+  const session = await resolveSessionAsync(req);
   if (!session) return res.status(401).json({ error: 'Unauthorized Axiom session' });
   const items = syncedSessions.get(session.userId) || [];
   return res.json({ success: true, userId: session.userId, sessions: items });
 });
 
-axiomRouter.post('/sessions/sync', (req: Request, res: Response) => {
-  const session = resolveSession(req);
+axiomRouter.post('/sessions/sync', async (req: Request, res: Response) => {
+  const session = await resolveSessionAsync(req);
   if (!session) return res.status(401).json({ error: 'Unauthorized Axiom session' });
   const { sessionId, title, payload } = req.body || {};
   if (!sessionId || typeof sessionId !== 'string') {

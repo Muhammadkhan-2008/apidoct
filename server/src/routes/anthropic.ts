@@ -17,7 +17,7 @@ import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarke
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { isClientAbortError, newClientAbortError } from '../lib/error-classify.js';
 import { logRequest } from '../lib/request-log.js';
-import { extractApiToken, isUnifiedKeyValid, getStickyModel, setStickyModel } from './proxy.js';
+import { extractApiToken, validateRequestQuota, getStickyModel, setStickyModel } from './proxy.js';
 import { runFallbackLoop, newFallbackState, recordUpstreamSuccess, type ExhaustionBody, setFallbackHeaders, setExhaustionHeaders, type AttemptRecord } from '../lib/fallback-loop.js';
 import { routedViaValue } from '../lib/header-value.js';
 import { applyTokenBudget, tokenBudgetMessage } from '../lib/guardrails.js';
@@ -188,10 +188,11 @@ function newMessageId(): string {
 }
 
 // ── Auth (shared with the OpenAI route) ─────────────────────────────────────
-function authenticate(req: Request, res: Response): boolean {
+async function authenticate(req: Request, res: Response, consume = true): Promise<boolean> {
   const token = extractApiToken(req);
-  if (!isUnifiedKeyValid(token)) {
-    sendError(res, 401, 'authentication_error', 'Invalid API key');
+  const authResult = await validateRequestQuota(token, consume);
+  if (!authResult.ok) {
+    sendError(res, authResult.status, authResult.type, authResult.message);
     return false;
   }
   return true;
@@ -420,7 +421,7 @@ function rescuedToToolCalls(
 
 anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   const start = Date.now();
-  if (!authenticate(req, res)) return;
+  if (!(await authenticate(req, res, true))) return;
 
   const parsed = messagesSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -434,9 +435,12 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
 
   const body = parsed.data;
   const requestedModel = body.model ?? 'auto';
-  const routedModel = body.model?.startsWith('claude/')
+  const rawRoutedModel = body.model?.startsWith('claude/')
     ? body.model.slice('claude/'.length)
     : body.model;
+  const routedModel = rawRoutedModel && ['axiom-flash', 'axiom-pro', 'axiom-auto', 'deepseek-flash', 'deepseek-v4-pro'].includes(rawRoutedModel.toLowerCase())
+    ? 'auto'
+    : rawRoutedModel;
   // The Anthropic wire format requires max_tokens, but OUR default injection
   // must not change the budget gate's verdict: gating AFTER defaulting made a
   // no-max_tokens request 413 here (input + 1024 over budget) where the chat
@@ -917,8 +921,8 @@ async function streamCompletion(
 
 // Anthropic token-counting endpoint. Claude Code calls this to size context
 // windows; we return a heuristic estimate (the proxy doesn't run a tokenizer).
-anthropicRouter.post('/messages/count_tokens', (req: Request, res: Response) => {
-  if (!authenticate(req, res)) return;
+anthropicRouter.post('/messages/count_tokens', async (req: Request, res: Response) => {
+  if (!(await authenticate(req, res, false))) return;
   const parsed = messagesSchema.safeParse(req.body);
   if (!parsed.success) {
     sendError(res, 400, 'invalid_request_error', 'Invalid request');
@@ -943,9 +947,9 @@ anthropicRouter.post('/messages/count_tokens', (req: Request, res: Response) => 
 //
 // Optional `claude/<real-id>` aliases let Claude Code's gateway picker discover
 // the full catalog; /messages strips the synthetic prefix before routing.
-anthropicRouter.get('/models', (req: Request, res: Response, next: NextFunction) => {
+anthropicRouter.get('/models', async (req: Request, res: Response, next: NextFunction) => {
   if (!req.headers['anthropic-version']) return next(); // OpenAI client → proxyRouter
-  if (!authenticate(req, res)) return;
+  if (!(await authenticate(req, res, false))) return;
 
   const { models } = buildModelListing();
   const available = models.filter(m => m.available === 1);

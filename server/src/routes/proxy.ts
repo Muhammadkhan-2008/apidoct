@@ -1,4 +1,4 @@
-import { axiomUsers, veloUsers } from './axiom.js';
+import { axiomUsers, veloUsers, consumeSessionQuota } from './axiom.js';
 import crypto from 'crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
@@ -39,10 +39,12 @@ export const proxyRouter = Router();
 // `model` entirely.
 const AUTO_MODEL_ID = 'auto';
 
+const AXIOM_VIRTUAL_MODELS = new Set(['axiom-flash', 'axiom-pro', 'axiom-auto', 'deepseek-flash', 'deepseek-v4-pro']);
+
 function isAutoModel(modelId: string | undefined): boolean {
   if (!modelId) return true;
   const lower = modelId.toLowerCase();
-  return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`);
+  return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`) || AXIOM_VIRTUAL_MODELS.has(lower);
 }
 
 // Constant-time string comparison for the unified API key. Plain `===` leaks
@@ -52,12 +54,32 @@ export function isUnifiedKeyValid(token: string | undefined): boolean {
   const unifiedKey = getUnifiedApiKey();
   if (!unifiedKey) return true;
   if (!token) return false;
-  if (token === 'apidoct-sk-local' || token === 'sk-apidoct-local' || token === 'apidoct-sk-local-secret') return true;
-  if (token.startsWith('velo_') || token.startsWith('axiom_')) {
-    if (veloUsers.has(token) || axiomUsers.has(token)) return true;
-    if (token.startsWith('velo_session_') || token.startsWith('axiom_session_') || token.startsWith('axiom_live_')) return true;
-  }
+  if (veloUsers.has(token) || axiomUsers.has(token)) return true;
   return timingSafeStringEqual(token, unifiedKey);
+}
+
+export async function validateRequestQuota(
+  token: string | undefined,
+  consume: boolean,
+): Promise<{ ok: true } | { ok: false; status: 401 | 429; type: 'authentication_error' | 'rate_limit_error'; message: string }> {
+  const unifiedKey = getUnifiedApiKey();
+  if (!unifiedKey) return { ok: true };
+  if (!token) return { ok: false, status: 401, type: 'authentication_error', message: 'Invalid API key' };
+  if (timingSafeStringEqual(token, unifiedKey)) return { ok: true };
+
+  const quota = await consumeSessionQuota(token, consume);
+  if (!quota.found) {
+    return { ok: false, status: 401, type: 'authentication_error', message: 'Invalid API key' };
+  }
+  if (!quota.allowed) {
+    return {
+      ok: false,
+      status: 429,
+      type: 'rate_limit_error',
+      message: `Daily limit exceeded (${quota.requestsToday}/${quota.dailyLimit} on ${quota.tier} plan). Please upgrade to Axiom Pro.`,
+    };
+  }
+  return { ok: true };
 }
 
 export function timingSafeStringEqual(provided: string, expected: string): boolean {
@@ -216,10 +238,11 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
 
 // OpenAI-compatible /models endpoint (used by Hermes for metadata) 
 // shows API models which is linked by the user
-proxyRouter.get('/models', (req: Request, res: Response) => {
+proxyRouter.get('/models', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  if (!isUnifiedKeyValid(token)) {
-    res.status(401).json({ error: { message: 'Invalid API key', type: 'authentication_error' } });
+  const authResult = await validateRequestQuota(token, false);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
   }
 
@@ -485,9 +508,9 @@ const EmbeddingsBody = z.object({
 
 proxyRouter.post('/embeddings', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
-    res.status(401).json({ error: { message: 'Invalid API key', type: 'authentication_error' } });
+  const authResult = await validateRequestQuota(token, true);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
   }
   const parsed = EmbeddingsBody.safeParse(req.body);
@@ -533,9 +556,9 @@ function mediaErrorType(status: number): string {
 
 proxyRouter.post('/images/generations', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
-    res.status(401).json({ error: { message: 'Invalid API key', type: 'authentication_error' } });
+  const authResult = await validateRequestQuota(token, true);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
   }
   const parsed = ImageBody.safeParse(req.body);
@@ -571,9 +594,9 @@ const SpeechBody = z.object({
 
 proxyRouter.post('/audio/speech', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
-    res.status(401).json({ error: { message: 'Invalid API key', type: 'authentication_error' } });
+  const authResult = await validateRequestQuota(token, true);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
   }
   const parsed = SpeechBody.safeParse(req.body);
@@ -625,9 +648,9 @@ proxyRouter.post('/audio/transcriptions', (req: Request, res: Response, next) =>
   // Auth before the multipart body is parsed: an unauthenticated caller's
   // upload is never buffered.
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
-    res.status(401).json({ error: { message: 'Invalid API key', type: 'authentication_error' } });
+  const authResult = await validateRequestQuota(token, true);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
   }
   transcriptionUpload.single('file')(req, res, (err: unknown) => {
@@ -786,11 +809,9 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
   res.setHeader('X-Request-ID', requestGroupId);
 
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
-    res.status(401).json({
-      error: { message: 'Invalid API key', type: 'authentication_error' },
-    });
+  const authResult = await validateRequestQuota(token, true);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
   }
 
@@ -1147,9 +1168,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // loopback callers. Browser pages can reach localhost, so socket locality is
   // not a reliable authorization boundary.
   const token = extractApiToken(req);
-  if (!isUnifiedKeyValid(token)) {
-    res.status(401).json({
-      error: { message: 'Invalid API key', type: 'authentication_error' },
+  const authResult = await validateRequestQuota(token, true);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({
+      error: { message: authResult.message, type: authResult.type },
     });
     return;
   }
