@@ -644,7 +644,7 @@ function transcriptionBadRequest(res: Response, message: string, code?: string):
   res.status(400).json({ error: { message, type: 'invalid_request_error', ...(code ? { code } : {}) } });
 }
 
-proxyRouter.post('/audio/transcriptions', (req: Request, res: Response, next) => {
+proxyRouter.post('/audio/transcriptions', async (req: Request, res: Response, next) => {
   // Auth before the multipart body is parsed: an unauthenticated caller's
   // upload is never buffered.
   const token = extractApiToken(req);
