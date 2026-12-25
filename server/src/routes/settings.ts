@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getUnifiedApiKey, regenerateUnifiedKey, getSetting, setSetting } from '../db/index.js';
+import { refuseReadingKeys } from '../middleware/keysWriteOnly.js';
 import { applyProxyUrl, applyProxyEnabled, applyProxyBypass, isProxyActive, getProxyUrl, isProxyEnabled, getProxyBypassPlatforms, PROXY_SCHEMES } from '../lib/proxy.js';
 import { getSavedFusionConfig, setSavedFusionConfig, savedFusionConfigSchema, getFusionMaxK } from '../services/fusion.js';
 import { isUnifyEnabled, setUnifyEnabled, getUnifyOverrides, setUnifyOverrides, unifyOverridesSchema } from '../services/model-groups.js';
@@ -226,7 +227,7 @@ settingsRouter.put('/guardrails', (req: Request, res: Response) => {
 });
 
 // Get the unified API key
-settingsRouter.get('/api-key', (_req: Request, res: Response) => {
+settingsRouter.get('/api-key', refuseReadingKeys, (_req: Request, res: Response) => {
   res.json({ apiKey: getUnifiedApiKey() });
 });
 
@@ -253,7 +254,7 @@ settingsRouter.put('/text-ad', (req: Request, res: Response) => {
 });
 
 // Regenerate the unified API key
-settingsRouter.post('/api-key/regenerate', (_req: Request, res: Response) => {
+settingsRouter.post('/api-key/regenerate', refuseReadingKeys, (_req: Request, res: Response) => {
   const newKey = regenerateUnifiedKey();
   res.json({ apiKey: newKey });
 });

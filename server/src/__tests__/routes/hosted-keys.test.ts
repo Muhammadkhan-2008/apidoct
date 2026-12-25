@@ -3,7 +3,7 @@ import type { Express } from 'express';
 import type { AddressInfo } from 'node:net';
 import { createServer, type Server } from 'node:http';
 import { createApp } from '../../app.js';
-import { getDb, initDb } from '../../db/index.js';
+import { getDb, getUnifiedApiKey, initDb } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
 import {
   canUseProvider,
@@ -43,12 +43,15 @@ describe('provider keys on a hosted gateway', () => {
     ['POST', '/api/keys/1/reveal'],
     ['POST', '/api/sync/export-token'],
     ['POST', '/api/sync/vault/backup'],
+    ['GET', '/api/settings/api-key'],
+    ['POST', '/api/settings/api-key/regenerate'],
   ])('%s %s hands no key to the owner either', async (method, path) => {
     addKey('groq');
     const headers = { ...session, 'x-reauth-password': 'password123' };
     const locked = await call(method, path, { headers });
     expect(locked.status).toBe(403);
     expect(locked.body.error.type).toBe('keys_write_only');
+    expect(JSON.stringify(locked.body)).not.toContain(getUnifiedApiKey());
     process.env.KEYS_WRITE_ONLY = '';
     expect((await call(method, path, { headers })).body?.error?.type).not.toBe('keys_write_only');
   });

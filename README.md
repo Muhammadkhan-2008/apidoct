@@ -160,7 +160,7 @@ A free Render service loses its database whenever it sleeps, and so everything y
    | `UNIFIED_API_KEY` | the key your apps send, at least 32 characters |
    | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | your dashboard login; the password needs at least 12 characters |
    | `FREEAPI_CONFIG_PATH` | `/etc/secrets/apidoct-config.json` |
-   | `KEYS_WRITE_ONLY` | `true`: provider keys can be added, tested and removed, but no address hands one out |
+   | `KEYS_WRITE_ONLY` | `true`: keys can be added, tested and removed, but no address hands one out, the gateway's own key included |
    | `MANAGEMENT_TOKEN` | lets another server of yours use the dashboard's API, at least 32 characters |
    | `FREEAPI_DB_BACKUP_URL`, `FREEAPI_DB_BACKUP_TOKEN`, `FREEAPI_DB_BACKUP_KEY` | keeps an encrypted copy of the database at an address that takes `PUT` and `GET`, and loads it at the start |
 
@@ -320,7 +320,7 @@ runAgent();
 | `UNIFIED_API_KEY` | Auto-generated | The key your apps send. Set it when the host loses its database on a restart. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | None | The owner's dashboard account, created at the start while no account exists. |
 | `FREEAPI_CONFIG_PATH` | None | JSON file with provider keys and models, applied at every start. |
-| `KEYS_WRITE_ONLY` | `false` | `true` turns off every way to read a provider key back (export, reveal, sync token). |
+| `KEYS_WRITE_ONLY` | `false` | `true` turns off every way to read a key back: provider keys (export, reveal, sync token) and the gateway's own key. |
 | `MANAGEMENT_TOKEN` | None | Bearer token for the dashboard's API, for a server of yours. At least 32 characters. |
 | `APIDOCT_CONTEXT_HANDOFF` | `on_model_switch` | Mode for injecting context recaps on fallback model switches. |
 | `STICKY_SESSION_TTL_MINUTES` | `30` | Minutes to pin multi-turn chat threads to the same provider. |
