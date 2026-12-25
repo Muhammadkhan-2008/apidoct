@@ -12,7 +12,7 @@ import { NodeScheduler } from './lib/scheduler.js';
 import { loadConfig } from './lib/config.js';
 import { applyDeclarativeConfigFromEnv } from './services/declarative-config.js';
 import { applyDeploymentAccessFromEnv } from './services/deployment-access.js';
-import { restoreDbBackupIfNeeded, startDbBackupPump } from './lib/db-backup.js';
+import { backupBeforeExit, restoreDbBackupIfNeeded, startDbBackupPump } from './lib/db-backup.js';
 import { userCount, resetUserPassword } from './services/auth.js';
 import { generateSetupCode } from './lib/setup-code.js';
 import { warnOnEnvDrift } from './lib/env-drift.js';
@@ -102,6 +102,15 @@ async function main() {
   };
 
   const server = app.listen(Number(PORT), HOST, onReady(HOST));
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    process.once(signal, () => {
+      // Hosts kill the process about 30 seconds after the signal.
+      setTimeout(() => process.exit(0), 25_000).unref();
+      void backupBeforeExit();
+      server.close(() => void backupBeforeExit().finally(() => process.exit(0)));
+      server.closeIdleConnections();
+    });
+  }
   server.on('error', (err: NodeJS.ErrnoException) => {
     // The default '::' bind fails where IPv6 is disabled (kernel
     // ipv6.disable=1 and the like) — retry IPv4-only rather than dying.
