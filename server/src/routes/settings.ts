@@ -233,7 +233,7 @@ settingsRouter.get('/api-key', (_req: Request, res: Response) => {
 // Get & Update Text Ad Banner Settings
 settingsRouter.get('/text-ad', (_req: Request, res: Response) => {
   res.json({
-    enabled: getSetting('text_ads_enabled') !== '0',
+    enabled: getSetting('text_ads_enabled') === '1',
     template: getSetting('text_ad_template') || '\n\n---\n⚡ *Sponsored by ApiDoct Gateway • 1B+ Free Tokens Pool • https://apidoct.netlify.app*',
   });
 });
@@ -247,7 +247,7 @@ settingsRouter.put('/text-ad', (req: Request, res: Response) => {
     setSetting('text_ad_template', template);
   }
   res.json({
-    enabled: getSetting('text_ads_enabled') !== '0',
+    enabled: getSetting('text_ads_enabled') === '1',
     template: getSetting('text_ad_template') || '\n\n---\n⚡ *Sponsored by ApiDoct Gateway • 1B+ Free Tokens Pool • https://apidoct.netlify.app*',
   });
 });

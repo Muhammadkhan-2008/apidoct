@@ -82,7 +82,7 @@ export function summarizeExhaustion(
   for (const line of diag) {
     const l = line.toLowerCase();
     if (l.includes('no provider registered')) bump('unsupported provider');
-    else if (/no enabled\+healthy key|no usable key|decrypt-error/.test(l)) bump('no usable key configured');
+    else if (/no enabled\+healthy key|no enabled model|no usable key|decrypt-error/.test(l)) bump('no usable key configured');
     else if (l.includes('< estimated')) bump('prompt too large for the model');
     else if (l.includes('no vision support')) bump('model lacks vision');
     else if (l.includes('no tool-calling support')) bump('model lacks tool-calling');
@@ -1393,6 +1393,8 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
   // through with no route — the only record of WHY the pool was empty on the
   // synchronous "all exhausted" path (nothing downstream logs it). See issue _1.
   const diag: string[] = [];
+  // Without a single key the chain has no entries, and so nothing to report on.
+  if (sortedChain.length === 0) diag.push('routing chain: no enabled model has an enabled+healthy key');
 
   for (const entry of sortedChain) {
     const label = `${entry.platform}/${entry.model_id}`;

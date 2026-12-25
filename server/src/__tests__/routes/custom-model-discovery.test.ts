@@ -222,10 +222,12 @@ describe('bulk registration of discovered models (#488)', () => {
     expect(rows.map(r => r.model_id)).toEqual(['relay-a', 'relay-b']);
   });
 
-  it('rejects a keyId that is not a custom endpoint', async () => {
+  it('takes a model for the key of a built-in provider, but no other address for it', async () => {
     const { body: added } = await post(app, '/api/keys', { platform: 'groq', key: 'gsk_test' });
-    const { status } = await post(app, '/api/keys/custom', { keyId: added.id, models: ['relay-a'] });
-    expect(status).toBe(400);
+    expect((await post(app, '/api/keys/custom', { keyId: added.id, models: ['relay-a'] })).status).toBe(201);
+    expect(getDb().prepare("SELECT platform FROM models WHERE model_id = 'relay-a'").all()).toEqual([{ platform: 'groq' }]);
+    const elsewhere = { keyId: added.id, baseUrl: ENDPOINT, models: ['relay-b'] };
+    expect((await post(app, '/api/keys/custom', elsewhere)).status).toBe(400);
   });
 
   it('rejects a baseUrl that contradicts the submitted keyId', async () => {

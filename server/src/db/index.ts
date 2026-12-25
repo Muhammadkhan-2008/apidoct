@@ -33,9 +33,9 @@ export function getDefaultDbPath(): string {
   return DB_PATH;
 }
 
-function isTermuxEnvironment(): boolean {
+function isTermuxEnvironment(platform: NodeJS.Platform): boolean {
   return (
-    process.platform === 'android' ||
+    platform === 'android' ||
     Boolean(process.env.TERMUX_VERSION) ||
     Boolean(process.env.PREFIX?.includes('com.termux'))
   );
@@ -60,7 +60,7 @@ function betterSqliteFactory(resolvedPath: string): Db {
 }
 
 export function defaultDbFactory(platform: NodeJS.Platform = process.platform): DbFactory {
-  return isTermuxEnvironment() ? nodeSqliteFactory : betterSqliteFactory;
+  return isTermuxEnvironment(platform) ? nodeSqliteFactory : betterSqliteFactory;
 }
 
 export function connectDb(
