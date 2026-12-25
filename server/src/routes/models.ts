@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/index.js';
+import type { Db } from '../db/types.js';
 import { hasProvider, resolveProvider } from '../providers/index.js';
 import { decrypt } from '../lib/crypto.js';
 import type { Platform } from '@apidoct/shared/types.js';
@@ -15,7 +16,7 @@ import {
 } from '../services/model-state.js';
 import { pruneUnavailableSavedFusionConfig } from '../services/fusion.js';
 import { getActiveProfileId } from '../services/profile-models.js';
-import { qualifiedModelMemberId } from '../lib/endpoint-scope.js';
+import { endpointScopeForBaseUrl, qualifiedModelMemberId } from '../lib/endpoint-scope.js';
 import { scanAndAutoFetchFreeModels } from '../services/free-model-scanner.js';
 
 export const modelsRouter = Router();
@@ -37,7 +38,7 @@ modelsRouter.post('/scan', async (_req: Request, res: Response) => {
 
 modelsRouter.post('/test', async (req: Request, res: Response) => {
   try {
-    const { modelDbId, platform, modelId, prompt } = req.body;
+    const { modelDbId, platform, modelId, prompt, keyId } = req.body;
     const db = getDb();
 
     let targetPlatform = platform as string | undefined;
@@ -57,15 +58,38 @@ modelsRouter.post('/test', async (req: Request, res: Response) => {
       }
     }
 
+    // One key alone, also a key that is turned off: does it answer?
+    const onlyKey = keyId == null ? null : keyForTest(db, Number(keyId));
+    if (keyId != null && !onlyKey) {
+      res.status(404).json({ success: false, error: 'Key not found' });
+      return;
+    }
+    if (onlyKey) {
+      if (targetPlatform && targetPlatform !== onlyKey.platform) {
+        res.status(400).json({ success: false, error: `This key is for "${onlyKey.platform}"` });
+        return;
+      }
+      targetPlatform = onlyKey.platform;
+      endpointScope = onlyKey.base_url;
+      targetModelId ??= bestModelOf(db, onlyKey);
+      if (!targetModelId) {
+        res.json({ success: false, status: 404, latencyMs: 0, error: `No model of "${onlyKey.platform}" is enabled, so there is nothing to ask.` });
+        return;
+      }
+      displayName = targetModelId ?? displayName;
+    }
+
     if (!targetPlatform || !targetModelId) {
       res.status(400).json({ success: false, error: 'Platform and modelId are required' });
       return;
     }
 
     // Find enabled key for this platform
-    const keyRows = db.prepare(
-      "SELECT id, platform, label, encrypted_key, iv, auth_tag, status FROM api_keys WHERE platform = ? AND enabled = 1 ORDER BY (status = 'healthy') DESC, id ASC"
-    ).all(targetPlatform) as any[];
+    const keyRows: TestKey[] = onlyKey ? [onlyKey] : (db.prepare(
+      `SELECT ${TEST_KEY_COLUMNS} FROM api_keys WHERE platform = ? AND enabled = 1 ORDER BY (status = 'healthy') DESC, id ASC`
+    ).all(targetPlatform) as TestKey[])
+      // Another endpoint's key must not be sent to this one.
+      .filter(key => targetPlatform !== 'custom' || isSameEndpoint(key.base_url, endpointScope));
 
     if (keyRows.length === 0) {
       res.json({
@@ -423,3 +447,32 @@ modelsRouter.get('/', (_req: Request, res: Response) => {
 
   res.json(result);
 });
+
+const TEST_KEY_COLUMNS = 'id, platform, label, encrypted_key, iv, auth_tag, status, base_url';
+
+interface TestKey {
+  id: number;
+  platform: string;
+  label: string;
+  encrypted_key: string;
+  iv: string;
+  auth_tag: string;
+  status: string;
+  base_url: string | null;
+}
+
+function keyForTest(db: Db, id: number): TestKey | undefined {
+  return db.prepare(`SELECT ${TEST_KEY_COLUMNS} FROM api_keys WHERE id = ?`).get(id) as TestKey | undefined;
+}
+
+/** The strongest enabled model a key can be asked with. */
+function bestModelOf(db: Db, key: TestKey): string | undefined {
+  const rows = db.prepare(
+    'SELECT model_id, endpoint_scope FROM models WHERE platform = ? AND enabled = 1 ORDER BY intelligence_rank ASC'
+  ).all(key.platform) as Array<{ model_id: string; endpoint_scope: string }>;
+  return rows.find(row => key.platform !== 'custom' || isSameEndpoint(key.base_url, row.endpoint_scope))?.model_id;
+}
+
+function isSameEndpoint(one: string | null, other: string | null): boolean {
+  return Boolean(one && other) && endpointScopeForBaseUrl(one!) === endpointScopeForBaseUrl(other!);
+}

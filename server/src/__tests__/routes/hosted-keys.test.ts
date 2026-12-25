@@ -71,6 +71,38 @@ describe('provider keys on a hosted gateway', () => {
     }
   });
 
+  it('asks one single key, also one that is off, and only at its own address', async () => {
+    const seen: Array<[string, string]> = [];
+    const provider = createServer((req, res) => {
+      seen.push([String(req.url), String(req.headers.authorization)]);
+      res.setHeader('Content-Type', 'application/json');
+      res.end('{"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}');
+    });
+    await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', resolve));
+    const at = (name: string) => `http://127.0.0.1:${(provider.address() as AddressInfo).port}/${name}/v1`;
+    const add = async (name: string, key: string) => (await call('POST', '/api/keys/custom', {
+      headers: management, body: { baseUrl: at(name), model: `${name}-model`, apiKey: key },
+    })).body;
+    const test = (body: unknown) => call('POST', '/api/models/test', { headers: management, body });
+    try {
+      const first = await add('a', 'key-of-a');
+      const second = await add('b', 'key-of-b');
+      await call('PATCH', `/api/keys/${second.keyId}`, { headers: management, body: { enabled: false } });
+      expect((await test({ keyId: second.keyId })).body).toMatchObject({ success: true, modelId: 'b-model', content: 'OK' });
+      expect((await test({ modelDbId: modelId('a-model') })).body.success).toBe(true);
+      // The key of b is off, and the one of a is not for this address.
+      expect((await test({ modelDbId: modelId('b-model') })).body).toMatchObject({ success: false, keyAvailable: false });
+      expect((await test({ keyId: first.keyId, platform: 'groq' })).status).toBe(400);
+      expect((await test({ keyId: 999 })).status).toBe(404);
+      expect(seen).toEqual([
+        ['/b/v1/chat/completions', 'Bearer key-of-b'],
+        ['/a/v1/chat/completions', 'Bearer key-of-a'],
+      ]);
+    } finally {
+      provider.close();
+    }
+  });
+
   it('opens the dashboard API for the management token, not what needs the password', async () => {
     addKey('groq');
     const list = await call('GET', '/api/keys', { headers: management });
@@ -145,6 +177,10 @@ describe('provider keys on a hosted gateway', () => {
       delete process.env.PROVIDER_DAILY_REQUEST_CAP_OPENROUTER;
     }
   });
+
+  function modelId(name: string): number {
+    return (getDb().prepare('SELECT id FROM models WHERE model_id = ?').get(name) as { id: number }).id;
+  }
 
   function addKey(platform: string): number {
     const { encrypted, iv, authTag } = encrypt(SECRET);
