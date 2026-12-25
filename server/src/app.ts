@@ -32,6 +32,7 @@ import { remoteRouter } from './routes/remote.js';
 import { syncRouter } from './routes/sync.js';
 import { axiomRouter } from './routes/axiom.js';
 import { requireAuth } from './middleware/requireAuth.js';
+import { requireAppAccess } from './middleware/requireAppAccess.js';
 import { createProxyRateLimiter, createAdminRateLimiter } from './middleware/rateLimit.js';
 
 // Password-guess ceiling for GET /api/keys/export. Deliberately low: a real
@@ -52,13 +53,21 @@ const DEFAULT_DASHBOARD_ORIGINS = [
   'http://127.0.0.1:3000',
   'http://localhost:52880',
   'http://localhost:52734',
+  'https://apidoct.netlify.app',
 ];
+
+// Addresses under /api that belong to the apps, not to the dashboard.
+const APP_API_PREFIXES = ['/api/auth/clerk-sync', '/api/axiom/', '/api/plugins/', '/api/v0/'];
+
+function isDashboardApi(pathname: string): boolean {
+  return pathname.startsWith('/api/') && !APP_API_PREFIXES.some(prefix => pathname.startsWith(prefix));
+}
 
 // SHA-256 of the inline theme/direction bootstrap in client/index.html, which
 // must run before first paint. Kept as a literal so the CSP header stays a
 // constant string; csp-inline-bootstrap.test.ts recomputes it from the real
 // index.html (source and build) and fails if the two ever drift apart.
-export const INLINE_BOOTSTRAP_SHA = "'sha256-/qvMO6ZXRgba3DHyiHL/ORujm0dQ1TMTpqeGYxAvnI0='";
+export const INLINE_BOOTSTRAP_SHA = "'sha256-NFg8vDooqNBPLSUPRqB/Fow03Kn/YH/0g91/JgcXByc='";
 
 // A build asset is safe to cache forever+immutable when its URL is
 // content-addressed. Vite parks every hashed chunk (JS, CSS, fonts, images)
@@ -173,11 +182,14 @@ export function createApp(config?: Config) {
 
     next();
   });
-  app.use(cors({
-    origin(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) {
-      callback(null, true);
-    },
-    credentials: true,
+  // Apps and websites may call the token-protected API from any origin. The
+  // dashboard's own API answers only the dashboard: on a fresh local install any
+  // web page could otherwise create the first account (loopback needs no code).
+  app.use(cors((req, callback) => {
+    callback(null, {
+      origin: isDashboardApi(req.path) ? [...allowedCorsOrigins] : true,
+      credentials: true,
+    });
   }));
   // 10mb: code agents (OpenCode, AionUI, Qwen Code) ship very large system
   // prompts + tool schemas + repo context; 1mb cut their sessions off
@@ -231,8 +243,8 @@ export function createApp(config?: Config) {
   app.use('/api/premium', requireAuth, premiumRouter);
   app.use('/api/cache', requireAuth, cacheRouter);
   app.use('/api/compression', requireAuth, compressionRouter);
-  app.use('/api/remote', remoteRouter);
-  app.use('/api/sync', syncRouter);
+  app.use('/api/remote', requireAuth, remoteRouter);
+  app.use('/api/sync', requireAuth, syncRouter);
   app.use('/', axiomRouter);
   app.use('/api/axiom', axiomRouter);
   app.use('/auth', axiomRouter);
@@ -244,6 +256,8 @@ export function createApp(config?: Config) {
   app.get('/axiom', (_req, res) => {
     res.redirect('/auth/login');
   });
+  // Every search spends the owner's Tavily quota, so it needs a session or a key.
+  app.use(['/api/search', '/v1/search'], createProxyRateLimiter(cfg.proxyRateLimitRpm), requireAppAccess);
   app.use('/api', searchRouter);
   app.use('/v1', searchRouter);
 

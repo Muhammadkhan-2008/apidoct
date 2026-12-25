@@ -11,6 +11,7 @@ import { installProcessSafetyNet } from './lib/process-safety-net.js';
 import { NodeScheduler } from './lib/scheduler.js';
 import { loadConfig } from './lib/config.js';
 import { applyDeclarativeConfigFromEnv } from './services/declarative-config.js';
+import { applyDeploymentAccessFromEnv } from './services/deployment-access.js';
 import { restoreDbBackupIfNeeded, startDbBackupPump } from './lib/db-backup.js';
 import { userCount, resetUserPassword } from './services/auth.js';
 import { generateSetupCode } from './lib/setup-code.js';
@@ -40,6 +41,7 @@ async function main() {
   }
   initDb(config.dbPath ?? undefined);
   applyDeclarativeConfigFromEnv();
+  applyDeploymentAccessFromEnv();
 
   // Environment-driven admin password reset for Render Cloud
   if (process.env.ADMIN_PASSWORD_RESET) {

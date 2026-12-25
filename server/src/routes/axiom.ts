@@ -34,8 +34,22 @@ export interface VeloUserSession {
 
 export const veloUsers = new Map<string, VeloUserSession>();
 
-// Master Admin Key
-export const MASTER_ADMIN_KEY = 'axiom_admin_master_secret_' + crypto.createHash('sha256').update('apidoct-admin').digest('hex').slice(0, 16);
+// Secrets come from the host's settings only. Without them the account features
+// are off: nobody can sign in, and no stored token is accepted.
+const SUPABASE_URL = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '') ?? '';
+const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? '';
+const CLERK_SECRET_KEY = process.env.CLERK_SECRET_KEY?.trim() ?? '';
+const hasSupabase = Boolean(SUPABASE_URL && SUPABASE_SERVICE_KEY);
+
+const MIN_ADMIN_KEY_LENGTH = 24;
+
+function isAxiomAdmin(req: Request): boolean {
+  const expected = process.env.AXIOM_ADMIN_KEY?.trim() ?? '';
+  const given = req.headers['x-admin-key'];
+  if (expected.length < MIN_ADMIN_KEY_LENGTH || typeof given !== 'string') return false;
+  const digest = (value: string) => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(digest(given), digest(expected));
+}
 
 function getTodayString(): string {
   return new Date().toISOString().slice(0, 10);
@@ -60,19 +74,14 @@ function normalizeReset<T extends { requestsToday: number; lastReset: string }>(
   return session;
 }
 
-function resolveSession(req: Request): AxiomUserSession | null {
-  const auth = extractSessionToken(req);
-  if (!auth) return null;
-  const session = axiomUsers.get(auth);
-  return session ? normalizeReset(session) : null;
-}
-
 export async function verifyAndHydrateUserToken(token: string | undefined): Promise<{ kind: 'axiom'; session: AxiomUserSession } | { kind: 'velo'; session: VeloUserSession } | null> {
   if (!token) return null;
   const cachedAxiom = axiomUsers.get(token);
   if (cachedAxiom) return { kind: 'axiom', session: normalizeReset(cachedAxiom) };
   const cachedVelo = veloUsers.get(token);
   if (cachedVelo) return { kind: 'velo', session: normalizeReset(cachedVelo) };
+
+  if (!hasSupabase) return null;
 
   // Cold-start hydration from Supabase so valid issued tokens survive server restarts
   try {
@@ -338,8 +347,11 @@ axiomRouter.get('/plugins/index.json', servePluginMarketIndex);
 axiomRouter.get('/api/plugins/market', servePluginMarketIndex);
 axiomRouter.get('/index.json', servePluginMarketIndex);
 
-// POST /api/plugins/submit - Allows public users to submit new community plugins
-axiomRouter.post('/api/plugins/submit', (req: Request, res: Response) => {
+// POST /api/plugins/submit - Allows signed-in users to submit new community plugins
+axiomRouter.post('/api/plugins/submit', async (req: Request, res: Response) => {
+  if (!(await resolveSessionAsync(req))) {
+    return res.status(401).json({ error: 'Sign in to submit a plugin.' });
+  }
   const { name, title, description, category = 'tools', author, version = '1.0.0', sourceUrl } = req.body || {};
   if (!name || typeof name !== 'string' || !name.startsWith('@') || !name.includes('/')) {
     return res.status(400).json({ error: 'Plugin name must be a valid scoped npm package name (e.g. @community/my-tool).' });
@@ -378,33 +390,6 @@ axiomRouter.post('/api/plugins/submit', (req: Request, res: Response) => {
 });
 
 // ── SUPABASE CLOUD DATABASE SYNC ──────────────────────────────────────────
-
-async function syncUserToSupabase(session: AxiomUserSession) {
-  const supabaseUrl = process.env.SUPABASE_URL;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!supabaseUrl || !serviceKey) return;
-  try {
-    await fetch(`${supabaseUrl}/rest/v1/axiom_users`, {
-      method: 'POST',
-      headers: {
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=merge-duplicates'
-      },
-      body: JSON.stringify({
-        email: session.email,
-        api_key: session.token,
-        tier: session.tier,
-        daily_limit: session.dailyLimit,
-        requests_today: session.requestsToday,
-        last_reset_date: session.lastReset
-      })
-    });
-  } catch (err) {
-    console.warn('[Supabase-Sync] Warning:', err);
-  }
-}
 
 async function syncPluginToSupabase(plugin: CommunityPlugin) {
   const supabaseUrl = process.env.SUPABASE_URL;
@@ -454,8 +439,8 @@ async function initSupabaseSync() {
             token: u.api_key,
             userId: u.id || `usr_${u.email.replace(/[^a-z0-9]/gi, '_')}`,
             email: u.email,
-            tier: u.tier || 'pro',
-            dailyLimit: u.daily_limit || 10000,
+            tier: u.tier === 'pro' || u.tier === 'ultra' ? 'pro' : 'free',
+            dailyLimit: u.daily_limit || (u.tier === 'pro' || u.tier === 'ultra' ? 20000 : 500),
             requestsToday: u.requests_today || 0,
             lastReset: u.last_reset_date || getTodayString(),
             createdAt: u.created_at || new Date().toISOString()
@@ -475,8 +460,9 @@ async function initSupabaseSync() {
     if (resVelo.ok) {
       const vUsers = await resVelo.json() as Array<any>;
       for (const u of vUsers) {
-        if ((u.api_key || u.id) && u.email) {
-          const key = u.api_key || `velo_user_${u.id}`;
+        // No made-up token for a row without one: a user id is not a secret.
+        if (u.api_key && u.email) {
+          const key = u.api_key;
           veloUsers.set(key, {
             token: key,
             userId: u.id,
@@ -499,313 +485,15 @@ async function initSupabaseSync() {
 }
 void initSupabaseSync();
 
-// ── ZERO-BUDGET CURSOR-STYLE POSTMAN DEEP LINK AUTH FLOW ─────────────────────
+// ── SIGN-IN FROM THE APPS ────────────────────────────────────────────────────
 
-function createOrGetSession(email: string, tier: 'free' | 'pro' = 'pro'): AxiomUserSession {
-  const cleanEmail = email.trim().toLowerCase();
-  for (const s of axiomUsers.values()) {
-    if (s.email.toLowerCase() === cleanEmail) {
-      return s;
-    }
-  }
+const APP_SCHEMES = new Set(['apidoct', 'axiom']);
 
-  const token = `axiom_usr_${tier}_` + crypto.randomBytes(16).toString('hex');
-  const session: AxiomUserSession = {
-    token,
-    userId: `usr_${crypto.randomBytes(6).toString('hex')}`,
-    email: cleanEmail,
-    tier,
-    dailyLimit: tier === 'pro' ? 20000 : 1000,
-    requestsToday: 0,
-    lastReset: getTodayString(),
-    createdAt: new Date().toISOString()
-  };
-
-  axiomUsers.set(token, session);
-  void syncUserToSupabase(session);
-  return session;
-}
-
-// GET /auth/login and GET /auth/start
+// GET /auth/login and GET /auth/start: sign in with Clerk, then open the app.
 function handleAuthLogin(req: Request, res: Response) {
-  const platform = String(req.query.platform || 'desktop');
-  const scheme = String(req.query.scheme || (platform === 'android' ? 'apidoct' : 'axiom'));
-  const prefillEmail = String(req.query.email || 'khanmuhammadkolachi390@gmail.com');
-  const auto = req.query.auto === 'true' || req.query.auto === '1';
-
-  // If auto=1, immediately generate token and perform deep link redirect
-  if (auto) {
-    const session = createOrGetSession(prefillEmail, 'pro');
-    const deepLinkUrl = `${scheme}://auth?token=${encodeURIComponent(session.token)}&email=${encodeURIComponent(session.email)}&tier=${session.tier}`;
-    return res.redirect(deepLinkUrl);
-  }
-
-  // Render sleek dark-mode authorization screen
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  return res.send(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Axiom Authorization Portal</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <style>
-    :root {
-      --bg: #090A0F;
-      --card-bg: #11141F;
-      --card-border: #1E2337;
-      --text: #F1F5F9;
-      --muted: #94A3B8;
-      --primary: #3B82F6;
-      --primary-hover: #2563EB;
-      --success: #10B981;
-      --accent: #8B5CF6;
-      --font: 'Plus Jakarta Sans', system-ui, sans-serif;
-      --mono: 'JetBrains Mono', monospace;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--font);
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 24px 16px;
-      background-image: 
-        radial-gradient(circle at 50% 0%, rgba(59, 130, 246, 0.15) 0%, transparent 60%),
-        radial-gradient(circle at 10% 90%, rgba(139, 92, 246, 0.1) 0%, transparent 40%);
-    }
-    .auth-container {
-      width: 100%;
-      max-width: 440px;
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 20px;
-      padding: 36px 32px;
-      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.05);
-      position: relative;
-      overflow: hidden;
-    }
-    .auth-container::before {
-      content: '';
-      position: absolute;
-      top: 0; left: 0; right: 0; height: 3px;
-      background: linear-gradient(90deg, #3B82F6, #8B5CF6, #EC4899);
-    }
-    .brand-header {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 24px;
-    }
-    .brand-icon {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #2563EB, #7C3AED);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 8px 16px -4px rgba(59, 130, 246, 0.5);
-    }
-    .brand-icon svg { width: 24px; height: 24px; fill: white; }
-    h1 { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
-    .subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 4px 10px;
-      border-radius: 9999px;
-      font-size: 11px;
-      font-weight: 600;
-      background: rgba(59, 130, 246, 0.15);
-      color: #60A5FA;
-      border: 1px solid rgba(59, 130, 246, 0.3);
-      margin-bottom: 20px;
-    }
-    .field-group { margin-bottom: 18px; }
-    label { display: block; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 6px; }
-    input {
-      width: 100%;
-      background: #0B0E17;
-      border: 1px solid var(--card-border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      color: white;
-      font-family: var(--font);
-      font-size: 14px;
-      outline: none;
-      transition: all 0.2s;
-    }
-    input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2); }
-    .btn {
-      width: 100%;
-      background: linear-gradient(135deg, #3B82F6, #2563EB);
-      color: white;
-      border: none;
-      border-radius: 10px;
-      padding: 13px;
-      font-size: 14px;
-      font-weight: 700;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      transition: all 0.2s;
-      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
-    }
-    .btn:hover { background: linear-gradient(135deg, #2563EB, #1D4ED8); transform: translateY(-1px); }
-    .btn-secondary {
-      background: #1E2337;
-      color: #E2E8F0;
-      box-shadow: none;
-      margin-top: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-    }
-    .btn-secondary:hover { background: #272F47; transform: translateY(-1px); }
-    .divider {
-      display: flex;
-      align-items: center;
-      text-align: center;
-      margin: 20px 0;
-      color: #475569;
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-    .divider::before, .divider::after {
-      content: '';
-      flex: 1;
-      border-bottom: 1px solid #1E2337;
-    }
-    .divider span { padding: 0 10px; }
-    .status-box {
-      display: none;
-      background: rgba(16, 185, 129, 0.1);
-      border: 1px solid rgba(16, 185, 129, 0.25);
-      border-radius: 12px;
-      padding: 18px;
-      text-align: center;
-      margin-top: 16px;
-    }
-    .status-title { color: #34D399; font-weight: 700; font-size: 15px; margin-bottom: 6px; }
-    .status-desc { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
-    .token-preview {
-      background: #0B0E17;
-      border: 1px solid var(--card-border);
-      border-radius: 8px;
-      padding: 10px;
-      font-family: var(--mono);
-      font-size: 11px;
-      color: #93C5FD;
-      word-break: break-all;
-      margin-bottom: 12px;
-      user-select: all;
-    }
-    .footer-note {
-      text-align: center;
-      margin-top: 24px;
-      font-size: 12px;
-      color: #64748B;
-    }
-  </style>
-</head>
-<body>
-  <div class="auth-container">
-    <div class="brand-header">
-      <div class="brand-icon">
-        <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"></path></svg>
-      </div>
-      <div>
-        <h1>Axiom Connect</h1>
-        <div class="subtitle">ApiDoct Universal Routing Gateway</div>
-      </div>
-    </div>
-
-    <div class="badge">
-      <span>●</span> Ready for Desktop & Android (${scheme}://)
-    </div>
-
-    <form id="auth-form" onsubmit="event.preventDefault(); triggerAuth();">
-      <div class="field-group">
-        <label>Account Email</label>
-        <input type="email" id="email" value="${prefillEmail}" required placeholder="developer@axiom.ai">
-      </div>
-
-      <div class="field-group">
-        <label>Target Client Scheme</label>
-        <input type="text" id="scheme" value="${scheme}" placeholder="apidoct or axiom">
-      </div>
-
-      <button type="submit" class="btn">
-        <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-        Authorize & Open App (Deep Link)
-      </button>
-
-      <button type="button" class="btn btn-secondary" onclick="generateTokenOnly()">
-        Copy Token Only (Manual Mode)
-      </button>
-    </form>
-
-    <div id="status-card" class="status-box">
-      <div class="status-title">🎉 Connected Successfully!</div>
-      <div class="status-desc">Opening your Axiom client... If your browser does not open it automatically, click below:</div>
-      <div class="token-preview" id="token-val">axiom_usr_pro_...</div>
-      <a id="deep-link-btn" href="#" class="btn" style="text-decoration: none; margin-bottom: 8px;">
-        Open in App Now
-      </a>
-    </div>
-
-    <div class="footer-note">
-      Postman-style Deep Link Auth • Zero Budget Architecture
-    </div>
-  </div>
-
-  <script>
-    async function triggerAuth() {
-      const email = document.getElementById('email').value.trim();
-      const scheme = document.getElementById('scheme').value.trim() || 'apidoct';
-      if (!email) return alert('Please enter an email.');
-
-      const res = await fetch('/api/axiom/auth/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, tier: 'pro' })
-      });
-      const data = await res.json();
-      if (data.token) {
-        showSuccess(data.token, email, scheme);
-      }
-    }
-
-    async function generateTokenOnly() {
-      await triggerAuth();
-    }
-
-    function showSuccess(token, email, scheme) {
-      document.getElementById('auth-form').style.display = 'none';
-      const statusCard = document.getElementById('status-card');
-      statusCard.style.display = 'block';
-      document.getElementById('token-val').innerText = token;
-      
-      const deepLink = scheme + '://auth?token=' + encodeURIComponent(token) + '&email=' + encodeURIComponent(email) + '&tier=pro';
-      document.getElementById('deep-link-btn').href = deepLink;
-
-      // Attempt immediate redirection to the registered OS protocol handler
-      setTimeout(() => {
-        window.location.href = deepLink;
-      }, 300);
-    }
-  </script>
-</body>
-</html>`);
+  const scheme = String(req.query.scheme || (req.query.platform === 'android' ? 'apidoct' : 'axiom'));
+  if (!APP_SCHEMES.has(scheme)) return res.status(400).send('Unknown app.');
+  return res.redirect(signInUrl(startAuthorization({ scheme })));
 }
 
 axiomRouter.get('/auth/login', handleAuthLogin);
@@ -821,6 +509,9 @@ function handleAuthCallback(req: Request, res: Response) {
 
   if (!token) {
     return res.status(400).send('Missing token in callback');
+  }
+  if (!APP_SCHEMES.has(scheme)) {
+    return res.status(400).send('Unknown app.');
   }
 
   const deepLink = `${scheme}://auth?token=${encodeURIComponent(token)}&email=${encodeURIComponent(email)}`;
@@ -909,23 +600,10 @@ axiomRouter.get('/status', async (req: Request, res: Response) => {
 /**
  * POST /api/axiom/auth/connect
  */
-axiomRouter.post('/auth/connect', (req: Request, res: Response) => {
-  const { email, tier = 'pro' } = req.body || {};
-  if (!email || typeof email !== 'string') {
-    return res.status(400).json({ error: 'Valid email is required' });
-  }
-
-  const session = createOrGetSession(email, tier === 'free' ? 'free' : 'pro');
-  return res.json({
-    success: true,
-    token: session.token,
-    session: {
-      email: session.email,
-      tier: session.tier,
-      dailyLimit: session.dailyLimit,
-      requestsToday: session.requestsToday
-    },
-    message: 'Axiom account connected successfully.'
+axiomRouter.post('/auth/connect', (_req: Request, res: Response) => {
+  return res.status(410).json({
+    error: 'Signing in with only an email is no longer possible.',
+    authUrl: '/auth/login',
   });
 });
 
@@ -950,8 +628,7 @@ axiomRouter.post('/track', async (req: Request, res: Response) => {
  * GET /api/axiom/admin/users
  */
 axiomRouter.get('/admin/users', (req: Request, res: Response) => {
-  const key = req.query.admin_key || req.headers['x-admin-key'];
-  if (key !== MASTER_ADMIN_KEY && key !== 'admin') {
+  if (!isAxiomAdmin(req)) {
     return res.status(403).json({ error: 'Forbidden: Invalid master admin credentials' });
   }
 
@@ -1070,15 +747,19 @@ axiomRouter.post('/auth-api/v0/users/logout', async (req: Request, res: Response
   }
   axiomUsers.delete(token);
   veloUsers.delete(token);
-  void fetch(`${SUPABASE_URL}/rest/v1/axiom_users?api_key=eq.${encodeURIComponent(token)}`, {
-    method: 'PATCH',
-    headers: {
-      apikey: SUPABASE_SERVICE_KEY,
-      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ api_key: 'revoked_' + crypto.randomBytes(12).toString('hex') }),
-  }).catch(() => {});
+  if (hasSupabase) {
+    for (const table of ['axiom_users', 'velo_users']) {
+      void fetch(`${SUPABASE_URL}/rest/v1/${table}?api_key=eq.${encodeURIComponent(token)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: SUPABASE_SERVICE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ api_key: 'revoked_' + crypto.randomBytes(12).toString('hex') }),
+      }).catch(() => {});
+    }
+  }
   return res.json({ code: 0, msg: 'success', data: { biz_code: 0, biz_data: true } });
 });
 
@@ -1089,10 +770,7 @@ axiomRouter.post('/v1/telemetry/logs', (_req: Request, res: Response) => {
 
 // ── CLERK & SUPABASE PRODUCTION AUTHENTICATION & ANTI-ABUSE ENGINE ─────────────
 
-const CLERK_SECRET_KEY = process.env.CLERK_SECRET_KEY || 'sk_test_nMaMZwKtxRQuTH2AyICoLqUKQCrgCtP9YmC3F1I4Jm';
 const CLERK_SIGN_IN_URL = 'https://usable-redfish-6.accounts.dev/sign-in';
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://nifmbydwumbemessouwx.supabase.co';
-const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5pZm1ieWR3dW1iZW1lc3NvdXd4Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc2ODIyNzkzOCwiZXhwIjoyMDgzODAzOTM4fQ.gx8uQoJbaXMv11JPmC9n2_mjFAn0vDZyGTWGGL5ta5E';
 
 interface DshAuthPendingSession {
   authorizeId: string;
@@ -1106,11 +784,33 @@ interface DshAuthPendingSession {
     avatarUrl?: string;
     tier: 'free' | 'pro';
   };
-  clientIp?: string;
-  deviceId?: string;
+  /** The app to open afterwards; without it the app asks for the result itself. */
+  scheme?: string;
 }
 
 const dshPendingAuths = new Map<string, DshAuthPendingSession>();
+const PENDING_AUTH_MS = 10 * 60 * 1000;
+const PUBLIC_URL = 'https://apidoct-backend-engine.onrender.com';
+
+function signInUrl(authorizeId: string): string {
+  const back = `${PUBLIC_URL}/auth/clerk-callback?authorize_id=${encodeURIComponent(authorizeId)}`;
+  return `${CLERK_SIGN_IN_URL}?redirect_url=${encodeURIComponent(back)}`;
+}
+
+function startAuthorization(options: { scheme?: string } = {}): string {
+  for (const [id, { createdAt }] of dshPendingAuths) {
+    if (Date.now() - createdAt > PENDING_AUTH_MS) dshPendingAuths.delete(id);
+  }
+  const authorizeId = 'dsh_auth_' + crypto.randomBytes(16).toString('hex');
+  dshPendingAuths.set(authorizeId, { authorizeId, createdAt: Date.now(), status: 'pending', ...options });
+  return authorizeId;
+}
+
+function findPendingAuth(authorizeId: unknown): DshAuthPendingSession | undefined {
+  const pending = typeof authorizeId === 'string' ? dshPendingAuths.get(authorizeId) : undefined;
+  return pending && Date.now() - pending.createdAt <= PENDING_AUTH_MS ? pending : undefined;
+}
+
 const deviceIpHistory = new Map<string, Array<{ ip: string; timestamp: number }>>();
 
 function verifyIpAntiAbuse(deviceId?: string, ip?: string): boolean {
@@ -1133,6 +833,7 @@ async function syncWithSupabase(
   app: 'axiom' | 'velo' = 'axiom',
   issuedToken?: string
 ) {
+  if (!hasSupabase) return;
   try {
     await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
       method: 'POST',
@@ -1207,17 +908,7 @@ axiomRouter.post(['/auth-api/v0/dsh/auth_init', '/auth-api/v0/axiom/auth_init'],
     });
   }
 
-  const authorizeId = 'dsh_auth_' + crypto.randomBytes(16).toString('hex');
-  const redirectTarget = `https://apidoct-backend-engine.onrender.com/auth/clerk-callback?authorize_id=${authorizeId}`;
-  const authorizeUrl = `${CLERK_SIGN_IN_URL}?redirect_url=${encodeURIComponent(redirectTarget)}`;
-
-  dshPendingAuths.set(authorizeId, {
-    authorizeId,
-    createdAt: Date.now(),
-    status: 'pending',
-    clientIp,
-    deviceId
-  });
+  const authorizeId = startAuthorization();
 
   return res.json({
     code: 0,
@@ -1225,7 +916,7 @@ axiomRouter.post(['/auth-api/v0/dsh/auth_init', '/auth-api/v0/axiom/auth_init'],
     data: {
       biz_code: 0,
       biz_data: {
-        authorize_url: authorizeUrl,
+        authorize_url: signInUrl(authorizeId),
         authorize_id: authorizeId,
         expires_in: 600
       }
@@ -1240,7 +931,7 @@ axiomRouter.post(['/auth-api/v0/dsh/auth_exchange', '/auth-api/v0/axiom/auth_exc
     return res.json({ code: 40001, msg: 'Missing authorize_id' });
   }
 
-  const pending = dshPendingAuths.get(authorize_id);
+  const pending = findPendingAuth(authorize_id);
   if (!pending) {
     return res.json({ code: 40004, msg: 'Authorization session expired or not found' });
   }
@@ -1352,7 +1043,8 @@ async function fetchClerkUser(userId: string): Promise<{ id: string; email: stri
   };
 }
 
-async function verifyClerkSessionOrUser(opts: { clerkToken?: string; sessionId?: string; clerkId?: string }): Promise<{ id: string; email: string; name: string; avatarUrl?: string } | null> {
+async function verifyClerkSession(opts: { clerkToken?: string; sessionId?: string }): Promise<{ id: string; email: string; name: string; avatarUrl?: string } | null> {
+  if (!CLERK_SECRET_KEY) return null;
   try {
     if (opts.clerkToken) {
       const claims = await verifyClerkJwtSignature(opts.clerkToken);
@@ -1367,9 +1059,6 @@ async function verifyClerkSessionOrUser(opts: { clerkToken?: string; sessionId?:
       const sess = (await sr.json()) as { status?: string; user_id?: string };
       if (sess.status !== 'active' || !sess.user_id) return null;
       return await fetchClerkUser(sess.user_id);
-    }
-    if (opts.clerkId) {
-      return await fetchClerkUser(opts.clerkId);
     }
   } catch {
     return null;
@@ -1399,10 +1088,33 @@ async function resolveUserTierFromSupabase(userId: string, email: string, table:
   return 'free';
 }
 
+// The domain of Clerk's API is the readable part of the publishable key.
+function clerkApiOrigin(): string {
+  const encoded = CLERK_PUBLISHABLE_KEY.replace(/^pk_(test|live)_/, '');
+  return `https://${Buffer.from(encoded, 'base64').toString('utf8').replace(/\$$/, '')}`;
+}
+
+function callbackPagePolicy(nonce: string): string {
+  const clerk = clerkApiOrigin();
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' https://cdn.jsdelivr.net ${clerk} https://challenges.cloudflare.com`,
+    `connect-src 'self' ${clerk}`,
+    "img-src 'self' data: https://img.clerk.com",
+    "style-src 'self' 'unsafe-inline'",
+    'frame-src https://challenges.cloudflare.com',
+    "worker-src 'self' blob:",
+    "form-action 'self'",
+    "base-uri 'self'",
+  ].join('; ');
+}
+
 // 4. Clerk OAuth Callback Redirect Handler (Client verifies Clerk browser session, then posts JWT to /auth/clerk-complete)
 axiomRouter.get('/auth/clerk-callback', (req: Request, res: Response) => {
-  const authorizeId = typeof req.query.authorize_id === 'string' ? req.query.authorize_id : '';
-  const signInRedirect = `${CLERK_SIGN_IN_URL}?redirect_url=${encodeURIComponent(`https://apidoct-backend-engine.onrender.com/auth/clerk-callback?authorize_id=${authorizeId}`)}`;
+  const asked = String(req.query.authorize_id ?? '');
+  const authorizeId = /^dsh_auth_[0-9a-f]{32}$/.test(asked) ? asked : '';
+  const nonce = crypto.randomBytes(16).toString('base64');
+  res.setHeader('Content-Security-Policy', callbackPagePolicy(nonce));
   return res.send(`<!DOCTYPE html>
 <html>
   <head>
@@ -1414,17 +1126,17 @@ axiomRouter.get('/auth/clerk-callback', (req: Request, res: Response) => {
       h2 { margin: 0 0 0.5rem; color: #38bdf8; }
       p { color: #94a3b8; font-size: 0.95rem; }
     </style>
-    <script async crossorigin="anonymous" data-clerk-publishable-key="${CLERK_PUBLISHABLE_KEY}" src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js"></script>
+    <script async nonce="${nonce}" crossorigin="anonymous" data-clerk-publishable-key="${CLERK_PUBLISHABLE_KEY}" src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js"></script>
   </head>
   <body>
     <div class="card">
       <h2 id="title">Verifying your Clerk session...</h2>
       <p id="msg">Please wait while Axiom confirms your signed-in account.</p>
     </div>
-    <script>
+    <script nonce="${nonce}">
       (async function () {
         const authorizeId = ${JSON.stringify(authorizeId)};
-        const fallbackLogin = ${JSON.stringify(signInRedirect)};
+        const fallbackLogin = ${JSON.stringify(signInUrl(authorizeId))};
         const waitForClerk = async () => {
           for (let i = 0; i < 60; i++) {
             if (window.Clerk) return window.Clerk;
@@ -1457,6 +1169,15 @@ axiomRouter.get('/auth/clerk-callback', (req: Request, res: Response) => {
         }
         document.getElementById('title').textContent = 'Authentication Successful';
         document.getElementById('msg').textContent = 'Signed in as ' + data.user.email + ' (' + data.user.tier.toUpperCase() + '). You can close this tab and return to Axiom.';
+        if (data.deepLink) {
+          const open = document.createElement('a');
+          open.href = data.deepLink;
+          open.textContent = 'Open the app';
+          open.style.color = '#38bdf8';
+          document.querySelector('.card').append(open);
+          window.location.href = data.deepLink;
+          return;
+        }
         setTimeout(() => window.close(), 2500);
       })();
     </script>
@@ -1466,7 +1187,7 @@ axiomRouter.get('/auth/clerk-callback', (req: Request, res: Response) => {
 
 axiomRouter.post('/auth/clerk-complete', async (req: Request, res: Response) => {
   const { authorize_id, clerkToken, sessionId } = req.body || {};
-  const verified = await verifyClerkSessionOrUser({ clerkToken, sessionId });
+  const verified = await verifyClerkSession({ clerkToken, sessionId });
   if (!verified) {
     return res.status(401).json({ success: false, error: 'Invalid or unverified Clerk session' });
   }
@@ -1486,18 +1207,22 @@ axiomRouter.post('/auth/clerk-complete', async (req: Request, res: Response) => 
   });
   void syncWithSupabase(user, 'axiom', token);
 
-  const pending = authorize_id ? dshPendingAuths.get(authorize_id) : undefined;
+  const pending = findPendingAuth(authorize_id);
   if (pending) {
     pending.status = 'success';
     pending.token = token;
     pending.user = user;
   }
-  return res.json({ success: true, user: { id: user.id, email: user.email, name: user.name, tier: user.tier } });
+  const deepLink = pending?.scheme
+    ? `${pending.scheme}://auth?token=${encodeURIComponent(token)}&email=${encodeURIComponent(user.email)}&tier=${user.tier}`
+    : undefined;
+  if (deepLink) dshPendingAuths.delete(authorize_id);
+  return res.json({ success: true, deepLink, user: { id: user.id, email: user.email, name: user.name, tier: user.tier } });
 });
 
 // 5. Universal Clerk-Supabase Auth Sync Endpoint (Used by Velo Code & Web App)
 axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => {
-  const { clerkToken, sessionId, clerkId, app = 'axiom' } = req.body || {};
+  const { clerkToken, sessionId, app = 'axiom' } = req.body || {};
   const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   const deviceId = req.body?.deviceId || ('dev_' + clientIp);
 
@@ -1507,10 +1232,10 @@ axiomRouter.post('/api/auth/clerk-sync', async (req: Request, res: Response) => 
     });
   }
 
-  const verified = await verifyClerkSessionOrUser({ clerkToken, sessionId, clerkId });
+  const verified = await verifyClerkSession({ clerkToken, sessionId });
   if (!verified) {
     return res.status(401).json({
-      error: 'Unauthorized: Valid Clerk verification (clerkToken, sessionId, or verified clerkId) is required.'
+      error: 'Unauthorized: Valid Clerk verification (clerkToken or sessionId) is required.'
     });
   }
 

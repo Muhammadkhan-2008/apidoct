@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { afterAll, describe, it, expect, beforeAll, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
+import { addProviderKey, stubProvidersDown } from '../helpers/provider.js';
 
 async function post(app: Express, path: string, body: any, key: string) {
   const server = app.listen(0);
@@ -37,6 +38,12 @@ describe('Vision-aware routing (#118, #125)', () => {
     initDb(':memory:');
     app = createApp();
     key = getUnifiedApiKey();
+    addProviderKey('google');
+    stubProvidersDown();
+  });
+
+  afterAll(() => {
+    vi.unstubAllGlobals();
   });
 
   it('seeds supports_vision: true for vision models, false for text-only', () => {
@@ -52,9 +59,9 @@ describe('Vision-aware routing (#118, #125)', () => {
   });
 
   it('lets an image request through routing when a vision model is enabled (no 422)', async () => {
-    // Seed has Gemini/Llama-4 vision models enabled but no provider keys, so
-    // routing exhausts → 429. The point: it is NOT the 422 "no vision model"
-    // error, proving the precheck passed and routing was attempted.
+    // Gemini has a key but is down, so routing exhausts. The point: it is NOT
+    // the 422 "no vision model" error, proving the precheck passed and routing
+    // was attempted.
     const { status, body } = await post(app, '/v1/chat/completions', IMAGE_MESSAGE, key);
     expect(status).not.toBe(422);
     expect(body?.error?.code).not.toBe('no_vision_model');

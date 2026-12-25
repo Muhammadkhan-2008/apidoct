@@ -143,10 +143,30 @@ docker run -d \
   --name apidoct \
   -p 3001:3001 \
   -e PORT=3001 \
-  -e ENCRYPTION_KEY=e8f9a2e4c1b3f5a7e9d0c2b4a6f8e0d2c4b6a8f0e2d4c6b8a0f2e4d6c8b0a2f4 \
+  -e ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   --restart unless-stopped \
   ghcr.io/apidoct/apidoct:latest
 ```
+
+---
+
+## ☁️ Render (or any host without a disk)
+
+A free Render service loses its database whenever it sleeps, and so everything you change in the dashboard. Keep the access and the provider keys in Render's own secret settings. They are applied at every start and never touch this repository.
+
+1. **Environment → Environment Variables**
+
+   | Name | Value |
+   | :--- | :--- |
+   | `ENCRYPTION_KEY` | `openssl rand -hex 32` |
+   | `UNIFIED_API_KEY` | the key your apps send, at least 32 characters |
+   | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | your dashboard login; the password needs at least 12 characters |
+   | `FREEAPI_CONFIG_PATH` | `/etc/secrets/apidoct-config.json` |
+   | `CLERK_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | only for the sign-in of the Axiom and Velo apps |
+
+2. **Environment → Secret Files**: add `apidoct-config.json` with your provider keys, see [the format](docs/install.md#declarative-startup-config).
+
+A key that was ever committed to a public repository is public for good. Make a new one at the provider and delete the old one there.
 
 ---
 
@@ -198,7 +218,7 @@ curl -X POST http://localhost:3001/api/auth/clerk-user \
 ```bash
 curl http://localhost:3001/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer apidoct-sk-local" \
+  -H "Authorization: Bearer YOUR_APIDOCT_KEY" \
   -d '{
     "model": "auto",
     "messages": [
@@ -212,7 +232,7 @@ curl http://localhost:3001/v1/chat/completions \
 ### 2. Anthropic Messages (`POST /v1/messages`)
 ```bash
 curl http://localhost:3001/v1/messages \
-  -H "x-api-key: apidoct-sk-local" \
+  -H "x-api-key: YOUR_APIDOCT_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
   -d '{
@@ -228,18 +248,11 @@ curl http://localhost:3001/v1/messages \
 ```bash
 curl http://localhost:3001/api/search \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer apidoct-sk-local" \
+  -H "Authorization: Bearer YOUR_APIDOCT_KEY" \
   -d '{
     "query": "latest DeepSeek V4 model release news",
     "maxResults": 5
   }'
-```
-
-### 3. Real-Time Web Search (`POST /api/search`)
-```bash
-curl http://localhost:3001/api/search \
-  -H "Content-Type: application/json" \
-  -d '{ "query": "Latest AI models release 2026", "limit": 3 }'
 ```
 
 ---
@@ -249,7 +262,7 @@ curl http://localhost:3001/api/search \
 ### Claude Code CLI
 ```bash
 export ANTHROPIC_BASE_URL="http://localhost:3001/v1"
-export ANTHROPIC_API_KEY="apidoct-sk-local"
+export ANTHROPIC_API_KEY="YOUR_APIDOCT_KEY"
 claude
 ```
 
@@ -262,7 +275,7 @@ claude
       "provider": "openai",
       "model": "auto",
       "apiBase": "http://localhost:3001/v1",
-      "apiKey": "apidoct-sk-local"
+      "apiKey": "YOUR_APIDOCT_KEY"
     }
   ]
 }
@@ -279,7 +292,7 @@ from openai import OpenAI
 # Connect your local custom AI agent directly to ApiDoct Unified Gateway
 client = OpenAI(
     base_url="http://localhost:3001/v1",
-    api_key="apidoct-sk-local"
+    api_key="YOUR_APIDOCT_KEY"
 )
 
 # Auto-route prompt across 40+ free AI providers
@@ -300,7 +313,7 @@ import OpenAI from 'openai';
 
 const agent = new OpenAI({
   baseURL: 'http://localhost:3001/v1',
-  apiKey: 'apidoct-sk-local',
+  apiKey: 'YOUR_APIDOCT_KEY',
 });
 
 async function runAgent() {
@@ -323,6 +336,10 @@ runAgent();
 | `PORT` | `3001` | HTTP port for gateway server and dashboard UI. |
 | `HOST_BIND` | `0.0.0.0` | Network binding interface (`0.0.0.0` for local network access). |
 | `ENCRYPTION_KEY` | Auto-generated | 64-character hex key used to encrypt API keys in SQLite vault. |
+| `UNIFIED_API_KEY` | Auto-generated | The key your apps send. Set it when the host loses its database on a restart. |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | None | The owner's dashboard account, created at the start while no account exists. |
+| `FREEAPI_CONFIG_PATH` | None | JSON file with provider keys and models, applied at every start. |
+| `AXIOM_ADMIN_KEY` | None | Opens `GET /admin/users` for the header `X-Admin-Key`. Without it the address is closed. |
 | `APIDOCT_CONTEXT_HANDOFF` | `on_model_switch` | Mode for injecting context recaps on fallback model switches. |
 | `STICKY_SESSION_TTL_MINUTES` | `30` | Minutes to pin multi-turn chat threads to the same provider. |
 

@@ -12,6 +12,7 @@ import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
 import { setStickyModel } from '../../routes/proxy.js';
+import { addProviderKey } from '../helpers/provider.js';
 
 function fakeRoute(provider: any) {
   return { provider, modelId: 'fake-model', modelDbId: 9999, apiKey: 'k', keyId: 1, platform: 'fake', displayName: 'Fake Model' };
@@ -39,6 +40,7 @@ describe('POST /v1/responses (#96)', () => {
     initDb(':memory:');
     app = createApp();
     key = getUnifiedApiKey();
+    addProviderKey('groq');
   });
 
   it('rejects requests without a valid unified key (401)', async () => {
@@ -236,6 +238,7 @@ describe('POST /v1/responses model routing priority (#579)', () => {
     initDb(':memory:');
     app = createApp();
     key = getUnifiedApiKey();
+    addProviderKey('groq');
     const db = getDb();
     db.prepare('DELETE FROM profile_models').run();
     db.prepare('DELETE FROM fallback_config').run();

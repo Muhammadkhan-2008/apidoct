@@ -106,9 +106,9 @@ describe('probe eligibility', () => {
   it('skips cooldowns that are about to expire on their own', async () => {
     bench('heuristic', { durationMs: 10 * MINUTE });
     const probe = probeReturning('valid');
-    // 9.5 minutes in: past half-bench, but the remaining 30s is less than a
-    // scan interval — the probe would cost more than the idle time it saves.
-    const now = Date.now() + 9 * MINUTE + 30_000;
+    // 9m45s in: past half-bench, but the remaining 15s is less than a scan
+    // interval — the probe would cost more than the idle time it saves.
+    const now = Date.now() + 9 * MINUTE + 45_000;
 
     await runCooldownProbePass({ now, probe, jitter: noJitter });
     await runCooldownProbePass({ now, probe, jitter: noJitter });
@@ -311,11 +311,11 @@ describe('startCooldownProbe / stopCooldownProbe', () => {
     delete process.env.COOLDOWN_PROBE_DISABLED;
   });
 
-  it('registers one every-minute scan job', () => {
+  it('registers one scan job, every 30 seconds', () => {
     const { scheduler, every } = makeScheduler();
     startCooldownProbe(scheduler);
     expect(every).toHaveLength(1);
-    expect(every[0].ms).toBe(60_000);
+    expect(every[0].ms).toBe(30_000);
   });
 
   it('is idempotent — double-start registers only one job', () => {

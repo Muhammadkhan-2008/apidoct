@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { afterEach, describe, it, expect, beforeAll, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
 import { routeRequest, setRoutingStrategy } from '../../services/router.js';
 import { encrypt } from '../../lib/crypto.js';
+import { addProviderKey, stubProvidersDown } from '../helpers/provider.js';
 
 async function post(app: Express, path: string, body: any, key: string) {
   const server = app.listen(0);
@@ -121,11 +122,17 @@ describe('Tools-aware routing', () => {
   });
 
   it('lets a tool request through routing when a tool-capable model is enabled (no 422)', async () => {
-    // No provider keys exist, so routing exhausts → 429/503. The point: it is
-    // NOT the 422 "no tools model" error, proving the precheck passed.
+    // Google has a key but is down, so routing exhausts. The point: it is NOT
+    // the 422 "no tools model" error, proving the precheck passed.
+    addProviderKey('google');
+    stubProvidersDown();
     const { status, body } = await post(app, '/v1/chat/completions', TOOLS_CHAT, key);
     expect(status).not.toBe(422);
     expect(body?.error?.code).not.toBe('no_tools_model');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('rejects a tool request with a clear 422 when no tool-capable model is enabled', async () => {
