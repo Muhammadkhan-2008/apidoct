@@ -20,6 +20,7 @@ import * as customModelEndpointIdentity from '../migrations/20260729_000001_cust
 import * as customEndpointHostLabels from '../migrations/20260802_000001_custom_endpoint_host_labels.js';
 import * as partnerModels from '../migrations/20261225_000001_partner_models.js';
 import * as keyLimits from '../migrations/20261225_000002_key_limits.js';
+import * as automaticModels from '../migrations/20261225_000003_automatic_models.js';
 
 export interface MigrationModule {
   up(db: Db): void;
@@ -52,6 +53,7 @@ export const CUSTOM_MODEL_ENDPOINT_IDENTITY_FILENAME = '20260729_000001_custom_m
 export const CUSTOM_ENDPOINT_HOST_LABELS_FILENAME = '20260802_000001_custom_endpoint_host_labels.ts';
 export const PARTNER_MODELS_FILENAME = '20261225_000001_partner_models.ts';
 export const KEY_LIMITS_FILENAME = '20261225_000002_key_limits.ts';
+export const AUTOMATIC_MODELS_FILENAME = '20261225_000003_automatic_models.ts';
 
 export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: LEGACY_BASELINE_FILENAME, module: legacyBaseline },
@@ -75,4 +77,5 @@ export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: CUSTOM_ENDPOINT_HOST_LABELS_FILENAME, module: customEndpointHostLabels },
   { filename: PARTNER_MODELS_FILENAME, module: partnerModels },
   { filename: KEY_LIMITS_FILENAME, module: keyLimits },
+  { filename: AUTOMATIC_MODELS_FILENAME, module: automaticModels },
 ];

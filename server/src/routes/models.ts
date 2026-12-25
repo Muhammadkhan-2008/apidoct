@@ -8,6 +8,7 @@ import { decrypt } from '../lib/crypto.js';
 import type { Platform } from '@apidoct/shared/types.js';
 import { deleteUnusedCustomEndpointKey } from '../lib/custom-provider-cleanup.js';
 import {
+  clearCatalogModelTombstone,
   isCatalogManagedModel,
   overriddenFieldNames,
   recordCatalogModelTombstone,
@@ -315,7 +316,7 @@ modelsRouter.patch('/:id', (req: Request, res: Response) => {
         for (const key of [
           'displayName', 'intelligenceRank', 'speedRank', 'sizeLabel',
           'rpmLimit', 'rpdLimit', 'tpmLimit', 'tpdLimit',
-          'monthlyTokenBudget', 'contextWindow', 'supportsVision', 'supportsTools',
+          'monthlyTokenBudget', 'contextWindow', 'supportsVision', 'supportsTools', 'enabled',
         ] as const) {
           if (Object.prototype.hasOwnProperty.call(modelPatch, key)) {
             overridePatch[key] = modelPatch[key] as never;
@@ -324,9 +325,18 @@ modelsRouter.patch('/:id', (req: Request, res: Response) => {
         upsertModelOverrides(db, row.platform, row.model_id, overridePatch);
       }
 
+      if (modelPatch.enabled !== undefined) {
+        db.prepare('UPDATE models SET off_reason = NULL WHERE id = ?').run(id);
+      }
       if (disablesModel) {
         db.prepare('UPDATE profile_models SET enabled = 0 WHERE model_db_id = ?').run(id);
         pruneUnavailableSavedFusionConfig();
+      } else if (modelPatch.enabled && isCatalogManagedModel(row)) {
+        // On means usable, also when it was turned off or retired before.
+        clearCatalogModelTombstone(db, 'chat', row.platform, row.model_id);
+        for (const table of ['fallback_config', 'profile_models']) {
+          db.prepare(`UPDATE ${table} SET enabled = 1 WHERE model_db_id = ?`).run(id);
+        }
       }
     }
 
@@ -424,6 +434,8 @@ modelsRouter.get('/', (_req: Request, res: Response) => {
     monthlyTokenBudget: m.monthly_token_budget,
     contextWindow: m.context_window,
     enabled: m.enabled === 1,
+    /** Turned off by the scanner: 'no key' or 'not offered' by its provider. */
+    offReason: m.off_reason ?? null,
     supportsVision: m.supports_vision === 1,
     supportsTools: m.supports_tools === 1,
     priority: m.priority,

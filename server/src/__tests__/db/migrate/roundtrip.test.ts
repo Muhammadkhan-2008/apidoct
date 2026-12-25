@@ -25,6 +25,7 @@ const CUSTOM_MODEL_ENDPOINT_IDENTITY_FILENAME = '20260729_000001_custom_model_en
 const CUSTOM_ENDPOINT_HOST_LABELS_FILENAME = '20260802_000001_custom_endpoint_host_labels.ts';
 const PARTNER_MODELS_FILENAME = '20261225_000001_partner_models.ts';
 const KEY_LIMITS_FILENAME = '20261225_000002_key_limits.ts';
+const AUTOMATIC_MODELS_FILENAME = '20261225_000003_automatic_models.ts';
 
 interface SchemaRow {
   type: string;
@@ -96,6 +97,7 @@ describe('migration round trip', () => {
         CUSTOM_ENDPOINT_HOST_LABELS_FILENAME,
         PARTNER_MODELS_FILENAME,
         KEY_LIMITS_FILENAME,
+        AUTOMATIC_MODELS_FILENAME,
       ]);
     } finally {
       db.close();

@@ -6,6 +6,7 @@ import {
   up as endpointIdentityUp,
   down as endpointIdentityDown,
 } from '../../../db/migrations/20260729_000001_custom_model_endpoint_identity.js';
+import { down as automaticModelsDown } from '../../../db/migrations/20261225_000003_automatic_models.js';
 
 // Per-endpoint model identity (#651): the migration has to change the shape of
 // a table two other tables point INTO, on databases that are already carrying
@@ -194,6 +195,8 @@ describe('custom model endpoint identity migration', () => {
     const db = await seededLegacyDb();
     try {
       await runMigrations(db, 'up');
+      // Newer migrations go down first, and this one adds a column to the table.
+      automaticModelsDown(db);
       const afterFirstUp = db.prepare('SELECT * FROM models ORDER BY id').all();
       const schemaAfterFirstUp = db.prepare(
         "SELECT sql FROM sqlite_master WHERE name = 'models'",

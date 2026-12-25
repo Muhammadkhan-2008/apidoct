@@ -8,6 +8,7 @@ import { normalizeBaseUrl } from '../lib/endpoint-scope.js';
 import { assessProviderUrl } from '../lib/url-guard.js';
 import { resolveProvider } from '../providers/index.js';
 import { resolveCustomEndpointKey } from '../services/custom-endpoint.js';
+import { bringBackModels } from '../services/free-model-scanner.js';
 
 export const sealedKeysRouter = Router();
 
@@ -42,6 +43,7 @@ sealedKeysRouter.post('/import-sealed', async (req: Request, res: Response) => {
   for (const item of parsed.data.keys) {
     keys.push({ platform: item.platform, label: item.label, outcome: await add(db, item) });
   }
+  bringBackModels(db);
   res.json({ added: keys.filter(key => key.outcome === 'added').length, keys });
 });
 

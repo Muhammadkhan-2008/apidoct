@@ -128,6 +128,13 @@ export class CohereProvider extends BaseProvider {
     yield* this.readSseStream(res);
   }
 
+  // The OpenAI-style list does not tell chat models from the others.
+  fetchModelCatalog(apiKey: string): Promise<Response> {
+    return this.fetchWithTimeout('https://api.cohere.com/v1/models?endpoint=chat&page_size=1000', {
+      headers: { 'Authorization': `Bearer ${apiKey}` },
+    }, 30000, { timeoutBounds: 'request' });
+  }
+
   async validateKey(apiKey: string, quotaContext?: QuotaObservationContext): Promise<KeyValidationResult> {
     // Transport errors propagate — health.ts marks status='error' without
     // counting toward auto-disable. Only confirmed 401/403 disables a key.

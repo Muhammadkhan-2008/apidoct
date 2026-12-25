@@ -141,6 +141,9 @@ export abstract class BaseProvider {
 
   abstract validateKey(apiKey: string, quotaContext?: QuotaObservationContext): Promise<KeyValidationResult>;
 
+  /** The provider's own list of models, body unread. Absent where there is none. */
+  fetchModelCatalog?(apiKey: string): Promise<Response>;
+
   /**
    * Turn a conventional 401/403 validation response into a diagnostic result.
    * Providers still return a simple boolean when no useful error body exists,

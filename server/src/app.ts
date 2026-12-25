@@ -7,6 +7,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { keysRouter } from './routes/keys.js';
 import { sealedKeysRouter } from './routes/sealed-keys.js';
+import { keyModelsRouter } from './routes/key-models.js';
 import { modelsRouter } from './routes/models.js';
 import { proxyRouter } from './routes/proxy.js';
 import { responsesRouter } from './routes/responses.js';
@@ -226,7 +227,7 @@ export function createApp(config?: Config) {
   // tight per-IP bucket on top of it.
   app.use('/api/keys/export', createAdminRateLimiter(EXPORT_RATE_LIMIT_RPM));
 
-  app.use('/api/keys', requireAuth, sealedKeysRouter, keysRouter);
+  app.use('/api/keys', requireAuth, sealedKeysRouter, keyModelsRouter, keysRouter);
   app.use('/api/models', requireAuth, modelsRouter);
   app.use('/api/profiles', requireAuth, profilesRouter);
   app.use('/api/fallback', requireAuth, fallbackRouter);

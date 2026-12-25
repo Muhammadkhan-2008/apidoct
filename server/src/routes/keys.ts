@@ -4,6 +4,7 @@ import { z } from 'zod';
 import multer from 'multer';
 import path from 'path';
 import { getDb } from '../db/index.js';
+import { bringBackModels } from '../services/free-model-scanner.js';
 import { resolveProvider, getAllProviders } from '../providers/index.js';
 import { encrypt, decrypt, maskKey } from '../lib/crypto.js';
 import { parseKeysFromFile, stripJsoncComments, stripTrailingCommas } from '../lib/key-parser.js';
@@ -177,13 +178,7 @@ function enabledModelCount(platform: string): number {
 // explain the silence instead of leaving the user staring at an empty list.
 function noModelsNotice(platform: string): string | undefined {
   if (enabledModelCount(platform) > 0) return undefined;
-  return (
-    `Key saved, but no ${platform} models are in your current catalog yet. ` +
-    `Newer providers are published to the premium catalog first and appear ` +
-    `for free-tier installs once they age into the monthly catalog. Add a ` +
-    `Premium license key to use them now, or add ${platform} as a custom ` +
-    `OpenAI-compatible provider with its base URL.`
-  );
+  return `Key saved, but no ${platform} models are in use yet. Ask the provider for its models and add the ones you want.`;
 }
 
 // Provider checklist (#543): every registered provider with whether the user
@@ -518,6 +513,7 @@ keysRouter.post('/', (req: Request, res: Response) => {
     const existing = db.prepare('SELECT id FROM api_keys WHERE platform = ? LIMIT 1').get(platform) as { id: number } | undefined;
     if (existing) {
       db.prepare("UPDATE api_keys SET enabled = 1, status = 'unknown' WHERE id = ?").run(existing.id);
+      bringBackModels(db, platform);
       res.status(200).json({
         id: existing.id,
         platform,
@@ -537,6 +533,7 @@ keysRouter.post('/', (req: Request, res: Response) => {
     INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled)
     VALUES (?, ?, ?, ?, ?, 'unknown', 1)
   `).run(platform, label ?? '', encrypted, iv, authTag);
+  bringBackModels(db, platform);
 
   res.status(201).json({
     id: result.lastInsertRowid,
@@ -1259,6 +1256,7 @@ keysRouter.patch('/platform/:platform', (req: Request, res: Response) => {
 
   const db = getDb();
   const result = db.prepare('UPDATE api_keys SET enabled = ? WHERE platform = ?').run(enabled ? 1 : 0, platform);
+  bringBackModels(db, String(platform));
 
   res.json({ success: true, enabled, updatedKeys: result.changes });
 });
@@ -1304,6 +1302,8 @@ keysRouter.patch('/:id', (req: Request, res: Response) => {
     res.status(404).json({ error: { message: 'Key not found' } });
     return;
   }
+
+  if (enabled) bringBackModels(db);
 
   const response: Record<string, unknown> = { success: true };
   if (enabled !== undefined) response.enabled = enabled;

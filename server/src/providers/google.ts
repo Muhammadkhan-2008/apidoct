@@ -777,6 +777,10 @@ export class GoogleProvider extends BaseProvider {
     }
   }
 
+  fetchModelCatalog(apiKey: string): Promise<Response> {
+    return this.fetchWithTimeout(`${API_BASE}/models?pageSize=1000`, { headers: { 'x-goog-api-key': apiKey } }, 30000, { timeoutBounds: 'request' });
+  }
+
   async validateKey(apiKey: string, quotaContext?: QuotaObservationContext): Promise<KeyValidationResult> {
     // Transport errors propagate — health.ts marks status='error' without
     // counting toward auto-disable.
