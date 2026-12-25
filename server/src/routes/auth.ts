@@ -64,7 +64,12 @@ function bearer(req: Request): string | undefined {
 // peer address, NOT req.ip or X-Forwarded-For: those are attacker-controlled
 // behind a proxy (and trust proxy is off by default anyway), so trusting them
 // here would let a remote caller pretend to be local and skip the setup code.
+// Their presence is proof enough of the opposite: hosts such as Render connect
+// to the app from a proxy on this machine, so every visitor has a loopback peer.
+const FORWARDING_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip'];
+
 function isLoopbackRemote(req: Request): boolean {
+  if (FORWARDING_HEADERS.some(name => req.headers[name] !== undefined)) return false;
   let addr = req.socket.remoteAddress ?? '';
   // Node reports IPv4 loopback over a dual-stack socket as "::ffff:127.0.0.1".
   if (addr.startsWith('::ffff:')) addr = addr.slice(7);

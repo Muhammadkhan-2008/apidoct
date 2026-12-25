@@ -21,12 +21,12 @@ function appWithRemote(remoteAddr: string): Express {
   return app;
 }
 
-async function postSetup(app: Express, body: unknown) {
+async function postSetup(app: Express, body: unknown, headers: Record<string, string> = {}) {
   const server = app.listen(0);
   const addr = server.address() as { port: number };
   const res = await fetch(`http://127.0.0.1:${addr.port}/api/auth/setup`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => null);
@@ -73,6 +73,17 @@ describe('First-run setup code gate (FIX 1)', () => {
     // No account was created.
     const count = (getDb().prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c;
     expect(count).toBe(0);
+  });
+
+  it.each([
+    ['x-forwarded-for', '203.0.113.7'],
+    ['x-forwarded-for', '127.0.0.1'],
+    ['forwarded', 'for=203.0.113.7'],
+    ['cf-connecting-ip', '203.0.113.7'],
+  ])('asks for the code behind a proxy on the same machine (%s: %s)', async (name, value) => {
+    const { status } = await postSetup(appWithRemote('127.0.0.1'), CREDS, { [name]: value });
+    expect(status).toBe(403);
+    expect(getDb().prepare('SELECT COUNT(*) AS c FROM users').get()).toEqual({ c: 0 });
   });
 
   it('rejects remote setup with a wrong code', async () => {
