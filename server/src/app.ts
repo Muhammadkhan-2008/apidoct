@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { keysRouter } from './routes/keys.js';
+import { sealedKeysRouter } from './routes/sealed-keys.js';
 import { modelsRouter } from './routes/models.js';
 import { proxyRouter } from './routes/proxy.js';
 import { responsesRouter } from './routes/responses.js';
@@ -30,7 +31,6 @@ import { urlTokenRouter } from './routes/url-tokens.js';
 import { searchRouter } from './routes/search.js';
 import { remoteRouter } from './routes/remote.js';
 import { syncRouter } from './routes/sync.js';
-import { axiomRouter } from './routes/axiom.js';
 import { requireAuth } from './middleware/requireAuth.js';
 import { requireAppAccess } from './middleware/requireAppAccess.js';
 import { createProxyRateLimiter, createAdminRateLimiter } from './middleware/rateLimit.js';
@@ -40,6 +40,7 @@ import { createProxyRateLimiter, createAdminRateLimiter } from './middleware/rat
 const EXPORT_RATE_LIMIT_RPM = 10;
 import { errorHandler } from './middleware/errorHandler.js';
 import { clientContextMiddleware } from './lib/client-context.js';
+import { backupSoon } from './lib/db-backup.js';
 import type { Config } from './lib/config.js';
 import { loadConfig } from './lib/config.js';
 
@@ -55,13 +56,6 @@ const DEFAULT_DASHBOARD_ORIGINS = [
   'http://localhost:52734',
   'https://apidoct.netlify.app',
 ];
-
-// Addresses under /api that belong to the apps, not to the dashboard.
-const APP_API_PREFIXES = ['/api/auth/clerk-sync', '/api/axiom/', '/api/plugins/', '/api/v0/'];
-
-function isDashboardApi(pathname: string): boolean {
-  return pathname.startsWith('/api/') && !APP_API_PREFIXES.some(prefix => pathname.startsWith(prefix));
-}
 
 // SHA-256 of the inline theme/direction bootstrap in client/index.html, which
 // must run before first paint. Kept as a literal so the CSP header stays a
@@ -187,7 +181,7 @@ export function createApp(config?: Config) {
   // web page could otherwise create the first account (loopback needs no code).
   app.use(cors((req, callback) => {
     callback(null, {
-      origin: isDashboardApi(req.path) ? [...allowedCorsOrigins] : true,
+      origin: req.path.startsWith('/api/') ? [...allowedCorsOrigins] : true,
       credentials: true,
     });
   }));
@@ -213,17 +207,18 @@ export function createApp(config?: Config) {
   );
   app.use(ollamaRouter);
 
-  // Dashboard auth (#35): /api/auth/{status,setup,login} bootstrap without a
-  // session; everything else under /api/* requires a logged-in dashboard user.
-  // The /v1 proxy keeps its own unified-API-key auth and is NOT gated here.
-  app.use('/api/auth', authRouter);
-
   // Admin API — all routes share an IP-based rate limiter to throttle
   // brute-force attempts (auth, key export, etc). The limiter is mounted
   // broadly on /api; requireAuth gates each sub-path individually so that
   // unauthenticated endpoints under /api (like /api/ping) are not blocked.
   const adminRateLimiter = createAdminRateLimiter();
   app.use('/api', adminRateLimiter);
+  app.use('/api', backupAfterChange);
+
+  // Dashboard auth (#35): /api/auth/{status,setup,login} bootstrap without a
+  // session; everything else under /api/* requires a logged-in dashboard user.
+  // The /v1 proxy keeps its own unified-API-key auth and is NOT gated here.
+  app.use('/api/auth', authRouter);
 
   // Key export re-verifies the dashboard password, which makes it the one admin
   // endpoint a guesser can attack. The broad limiter above is sized for normal
@@ -231,7 +226,7 @@ export function createApp(config?: Config) {
   // tight per-IP bucket on top of it.
   app.use('/api/keys/export', createAdminRateLimiter(EXPORT_RATE_LIMIT_RPM));
 
-  app.use('/api/keys', requireAuth, keysRouter);
+  app.use('/api/keys', requireAuth, sealedKeysRouter, keysRouter);
   app.use('/api/models', requireAuth, modelsRouter);
   app.use('/api/profiles', requireAuth, profilesRouter);
   app.use('/api/fallback', requireAuth, fallbackRouter);
@@ -245,17 +240,6 @@ export function createApp(config?: Config) {
   app.use('/api/compression', requireAuth, compressionRouter);
   app.use('/api/remote', requireAuth, remoteRouter);
   app.use('/api/sync', requireAuth, syncRouter);
-  app.use('/', axiomRouter);
-  app.use('/api/axiom', axiomRouter);
-  app.use('/auth', axiomRouter);
-  app.use('/plugins', axiomRouter);
-  app.use('/api/plugins', axiomRouter);
-  app.get('/console', (_req, res) => {
-    res.redirect('/auth/login');
-  });
-  app.get('/axiom', (_req, res) => {
-    res.redirect('/auth/login');
-  });
   // Every search spends the owner's Tavily quota, so it needs a session or a key.
   app.use(['/api/search', '/v1/search'], createProxyRateLimiter(cfg.proxyRateLimitRpm), requireAppAccess);
   app.use('/api', searchRouter);
@@ -380,4 +364,13 @@ export function createApp(config?: Config) {
   }
 
   return app;
+}
+
+function backupAfterChange(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.on('finish', () => {
+      if (res.statusCode < 400) backupSoon();
+    });
+  }
+  next();
 }

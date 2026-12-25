@@ -81,6 +81,7 @@ export function RemoteConnectDialog({ open, onOpenChange }: { open: boolean; onO
       setTimeout(() => setCopiedToken(false), 3000)
       toast.success('Sync Token copied to clipboard!')
     },
+    onError: (err: any) => toast.error(err.message || 'Export failed'),
   })
 
   const importTokenMutation = useMutation({

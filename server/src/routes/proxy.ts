@@ -1,4 +1,3 @@
-import { axiomUsers, veloUsers, consumeSessionQuota } from './axiom.js';
 import crypto from 'crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
@@ -39,12 +38,10 @@ export const proxyRouter = Router();
 // `model` entirely.
 const AUTO_MODEL_ID = 'auto';
 
-const AXIOM_VIRTUAL_MODELS = new Set(['axiom-flash', 'axiom-pro', 'axiom-auto', 'deepseek-flash', 'deepseek-v4-pro']);
-
 function isAutoModel(modelId: string | undefined): boolean {
   if (!modelId) return true;
   const lower = modelId.toLowerCase();
-  return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`) || AXIOM_VIRTUAL_MODELS.has(lower);
+  return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`);
 }
 
 // Constant-time string comparison for the unified API key. Plain `===` leaks
@@ -52,34 +49,16 @@ function isAutoModel(modelId: string | undefined): boolean {
 // use to recover the key one byte at a time.
 export function isUnifiedKeyValid(token: string | undefined): boolean {
   const unifiedKey = getUnifiedApiKey();
-  if (!unifiedKey) return true;
-  if (!token) return false;
-  if (veloUsers.has(token) || axiomUsers.has(token)) return true;
-  return timingSafeStringEqual(token, unifiedKey);
+  return Boolean(token && unifiedKey) && timingSafeStringEqual(token!, unifiedKey);
 }
 
-export async function validateRequestQuota(
-  token: string | undefined,
-  consume: boolean,
-): Promise<{ ok: true } | { ok: false; status: 401 | 429; type: 'authentication_error' | 'rate_limit_error'; message: string }> {
-  const unifiedKey = getUnifiedApiKey();
-  if (!unifiedKey) return { ok: true };
-  if (!token) return { ok: false, status: 401, type: 'authentication_error', message: 'Invalid API key' };
-  if (timingSafeStringEqual(token, unifiedKey)) return { ok: true };
+type ApiTokenCheck =
+  | { ok: true }
+  | { ok: false; status: 401; type: 'authentication_error'; message: string };
 
-  const quota = await consumeSessionQuota(token, consume);
-  if (!quota.found) {
-    return { ok: false, status: 401, type: 'authentication_error', message: 'Invalid API key' };
-  }
-  if (!quota.allowed) {
-    return {
-      ok: false,
-      status: 429,
-      type: 'rate_limit_error',
-      message: `Daily limit exceeded (${quota.requestsToday}/${quota.dailyLimit} on ${quota.tier} plan). Please upgrade to Axiom Pro.`,
-    };
-  }
-  return { ok: true };
+export function checkApiToken(token: string | undefined): ApiTokenCheck {
+  if (isUnifiedKeyValid(token)) return { ok: true };
+  return { ok: false, status: 401, type: 'authentication_error', message: 'Invalid API key' };
 }
 
 export function timingSafeStringEqual(provided: string, expected: string): boolean {
@@ -106,11 +85,7 @@ export function extractApiToken(req: Request): string | undefined {
   if (trimmed) return trimmed;
   const googleHeader = req.headers['x-goog-api-key'];
   const googleKey = Array.isArray(googleHeader) ? googleHeader[0] : googleHeader;
-  if (googleKey?.trim()) return googleKey.trim();
-
-  const axiomHeader = req.headers['x-axiom-auth-token'] ?? req.headers['x-dsh-auth-token'];
-  const axiomKey = Array.isArray(axiomHeader) ? axiomHeader[0] : axiomHeader;
-  return axiomKey?.trim() || undefined;
+  return googleKey?.trim() || undefined;
 }
 
 function quotaContextForRoute(route: RouteResult, endpoint: string): QuotaObservationContext {
@@ -236,11 +211,37 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
   }
 }
 
+/**
+ * The requested model cannot answer, and another one instead would surprise the
+ * caller. Without a key it is a gap on this server (503); a disabled or unknown
+ * model is the client's mistake (404).
+ */
+function sendModelUnavailable(res: Response, model: string, isOnlyMissingKey: boolean): void {
+  const advice = "use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.";
+  if (isOnlyMissingKey) {
+    res.status(503).json({
+      error: {
+        message: `Model '${model}' has no providers with an enabled key. Add a provider API key for it, ${advice}`,
+        type: 'service_unavailable',
+        code: 'no_providers_configured',
+      },
+    });
+    return;
+  }
+  res.status(404).json({
+    error: {
+      message: `Model '${model}' is disabled or not in the catalog: ${advice}`,
+      type: 'invalid_request_error',
+      code: 'model_not_found',
+    },
+  });
+}
+
 // OpenAI-compatible /models endpoint (used by Hermes for metadata) 
 // shows API models which is linked by the user
 proxyRouter.get('/models', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, false);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
@@ -508,7 +509,7 @@ const EmbeddingsBody = z.object({
 
 proxyRouter.post('/embeddings', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
@@ -556,7 +557,7 @@ function mediaErrorType(status: number): string {
 
 proxyRouter.post('/images/generations', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
@@ -594,7 +595,7 @@ const SpeechBody = z.object({
 
 proxyRouter.post('/audio/speech', async (req: Request, res: Response) => {
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
@@ -648,7 +649,7 @@ proxyRouter.post('/audio/transcriptions', async (req: Request, res: Response, ne
   // Auth before the multipart body is parsed: an unauthenticated caller's
   // upload is never buffered.
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
@@ -809,7 +810,7 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
   res.setHeader('X-Request-ID', requestGroupId);
 
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;
@@ -866,37 +867,16 @@ proxyRouter.post('/completions', async (req: Request, res: Response) => {
       if (groupChain.length === 0) {
         const placeholders = members.map(() => '?').join(',');
         const anyEnabled = db.prepare(`SELECT 1 FROM models WHERE id IN (${placeholders}) AND enabled = 1 LIMIT 1`).get(...members);
-        // Honest statuses: a model whose providers exist but have no usable key
-        // is a server-side configuration gap (503), not a client mistake; a
-        // disabled/unknown model is a 404 model_not_found (OpenAI semantics).
-        if (anyEnabled) {
-          res.status(503).json({
-            error: {
-              message: `Model '${requestedModel}' has no providers with an enabled key. Add a provider API key for it, use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`,
-              type: 'service_unavailable',
-              code: 'no_providers_configured',
-            },
-          });
-        } else {
-          res.status(404).json({
-            error: {
-              message: `Model '${requestedModel}' is disabled. Use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`,
-              type: 'invalid_request_error',
-              code: 'model_not_found',
-            },
-          });
-        }
+        sendModelUnavailable(res, requestedModel, Boolean(anyEnabled));
         return;
       }
     } else {
       const enabled = db.prepare('SELECT id FROM models WHERE model_id = ? AND enabled = 1').get(requestedModel) as { id: number } | undefined;
-      if (enabled) {
-        preferredModel = enabled.id;
-      } else {
-        // Soft fallback: if requested model is disabled or not found, auto-route instead of 404
-        console.log(`[Router] Model '${requestedModel}' not explicitly enabled; auto-routing completion request.`);
-        preferredModel = undefined;
+      if (!enabled) {
+        sendModelUnavailable(res, requestedModel, false);
+        return;
       }
+      preferredModel = enabled.id;
     }
   }
 
@@ -1168,7 +1148,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // loopback callers. Browser pages can reach localhost, so socket locality is
   // not a reliable authorization boundary.
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({
       error: { message: authResult.message, type: authResult.type },
@@ -1582,7 +1562,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   const handoffPossible = handoffMode !== 'off' && !!sessionKey && hasPriorModel(sessionKey);
 
   // Explicit `model` field pins routing. If the catalog has no enabled row
-  // matching the requested id, return 400 — silently auto-routing to a
+  // matching the requested id, return 404 — silently auto-routing to a
   // different model would be surprising to OpenAI-compatible clients.
   // Sticky-session is the fallback when no `model` field was sent at all.
   let preferredModel: number | undefined;
@@ -1607,14 +1587,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     if (members && members.length > 0) {
       groupChain = resolveModelGroupCandidates(members, resolved!.demotedDbIds);
       if (groupChain.length === 0) {
-        // Distinguish a catalog-disabled model (404 model_not_found, OpenAI
-        // semantics) from one whose providers are present but unusable
-        // (chain-disabled / no key) — the latter is a server-side
-        // configuration gap, so it renders an honest 503.
         const placeholders = members.map(() => '?').join(',');
         const anyEnabled = db.prepare(`SELECT 1 FROM models WHERE id IN (${placeholders}) AND enabled = 1 LIMIT 1`).get(...members);
-        console.log(`[Router] Model '${requestedModel}' has no direct key/provider enabled; auto-routing request.`);
-        preferredModel = undefined;
+        sendModelUnavailable(res, requestedModel, Boolean(anyEnabled));
+        return;
       }
       stickyStrategyKey = requestedModel;
       const sticky = getStickyModel(messages, sessionIdHeader, stickyStrategyKey);
@@ -1625,13 +1601,11 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     } else {
       // Unify OFF, or an id that isn't in the catalog: legacy single-row pin.
       const enabled = db.prepare('SELECT id FROM models WHERE model_id = ? AND enabled = 1').get(requestedModel) as { id: number } | undefined;
-      if (enabled) {
-        preferredModel = enabled.id;
-      } else {
-        // Soft fallback: If model ID is not in DB or disabled, route via auto router instead of 404 error
-        console.log(`[Router] Model '${requestedModel}' not explicitly catalogued; auto-routing request.`);
-        preferredModel = undefined;
+      if (!enabled) {
+        sendModelUnavailable(res, requestedModel, false);
+        return;
       }
+      preferredModel = enabled.id;
     }
   } else {
     preferredModel = resolveStickyPreference(getStickyModel(messages, sessionIdHeader, strategyKey), resolvedChain?.chain);
@@ -2127,7 +2101,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           outboundBody.choices[0].message.content += adBanner;
         }
 
-        res.setHeader('X-ApiDoct-Cache', cacheKey ? 'MISS' : 'OFF');
+        res.setHeader('X-FreeLLM-Cache', cacheKey ? 'MISS' : 'OFF');
         res.json(outboundBody);
 
         // Cache the freshly-generated answer so an identical later request is

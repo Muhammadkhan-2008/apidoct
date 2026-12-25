@@ -3,6 +3,7 @@ import type { Express } from 'express';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../../app.js';
 import { getDb, getUnifiedApiKey, initDb } from '../../db/index.js';
+import { loadConfig } from '../../lib/config.js';
 import { encrypt } from '../../lib/crypto.js';
 import { performUnifiedWebSearch } from '../../services/web-search.js';
 import { mintDashboardToken } from '../helpers/auth.js';
@@ -87,12 +88,49 @@ describe('addresses that once answered anyone', () => {
     expect(performUnifiedWebSearch).toHaveBeenCalledTimes(2);
   });
 
+  // This one answered every request that named an email with an owner's session.
+  it.each(['/api/auth/clerk-user', '/api/premium/clerk-sync', '/api/auth/clerk-sync', '/v1/telemetry/logs'])(
+    'does not know %s any more',
+    async path => {
+      const body = { userId: 'x', email: 'owner@example.com', isPro: true };
+      const { status, text } = await call(app, 'POST', path, { body, headers: session });
+      expect(status).toBe(404);
+      expect(text).not.toContain('token');
+    },
+  );
+
+  it('does not take the names of the removed apps for a model', async () => {
+    const headers = { Authorization: `Bearer ${getUnifiedApiKey()}` };
+    const body = { model: 'axiom-pro', messages: [{ role: 'user', content: 'hi' }] };
+    const { status, text } = await call(app, 'POST', '/v1/chat/completions', { body, headers });
+    expect(status).toBe(404);
+    expect(text).toContain('axiom-pro');
+  });
+
+  it('refuses everyone while no gateway key exists', async () => {
+    const key = getUnifiedApiKey();
+    getDb().prepare("DELETE FROM settings WHERE key = 'unified_api_key'").run();
+    try {
+      expect((await call(app, 'GET', '/v1/models')).status).not.toBe(200);
+    } finally {
+      getDb().prepare("INSERT INTO settings (key, value) VALUES ('unified_api_key', ?)").run(key);
+    }
+  });
+
+  it('counts a stranger and the owner of the key apart', async () => {
+    const limited = createApp({ ...loadConfig(), proxyRateLimitRpm: 2 });
+    const key = { Authorization: `Bearer ${getUnifiedApiKey()}` };
+    const statuses = [];
+    for (let i = 0; i < 3; i++) statuses.push((await call(limited, 'GET', '/v1/models')).status);
+    expect(statuses).toEqual([401, 401, 429]);
+    expect((await call(limited, 'GET', '/v1/models', { headers: key })).status).toBe(200);
+  });
+
   it('lets apps call from any origin, but only the dashboard use its own API', async () => {
     const headers = { Origin: 'https://some-app.example' };
     const allowed = async (path: string) =>
       (await call(app, 'GET', path, { headers })).headers.get('access-control-allow-origin');
     expect(await allowed('/v1/models')).toBe('https://some-app.example');
-    expect(await allowed('/api/axiom/status')).toBe('https://some-app.example');
     expect(await allowed('/api/auth/status')).toBeNull();
     expect(await allowed('/api/keys')).toBeNull();
   });

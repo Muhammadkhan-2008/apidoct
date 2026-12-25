@@ -16,7 +16,7 @@ import { contentToString } from '../lib/content.js';
 import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker } from '../lib/tool-call-rescue.js';
 import {
-  validateRequestQuota,
+  checkApiToken,
   extractApiToken,
   getRequestGroupId,
   getStickyModel,
@@ -38,12 +38,10 @@ export const responsesRouter = Router();
 
 const AUTO_MODEL_ID = 'auto';
 
-const AXIOM_VIRTUAL_MODELS = new Set(['axiom-flash', 'axiom-pro', 'axiom-auto', 'deepseek-flash', 'deepseek-v4-pro']);
-
 function isAutoModel(modelId: string | undefined): boolean {
   if (!modelId) return true;
   const lower = modelId.toLowerCase();
-  return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`) || AXIOM_VIRTUAL_MODELS.has(lower);
+  return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -316,7 +314,7 @@ responsesRouter.post('/responses', async (req: Request, res: Response) => {
 
   // Same unified-key auth as the proxy (accepts Bearer or x-api-key).
   const token = extractApiToken(req);
-  const authResult = await validateRequestQuota(token, true);
+  const authResult = checkApiToken(token);
   if (!authResult.ok) {
     res.status(authResult.status).json({ error: { message: authResult.message, type: authResult.type } });
     return;

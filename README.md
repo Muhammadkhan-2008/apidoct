@@ -25,7 +25,6 @@
 - [🐳 Docker Deployment](#-docker-deployment)
 - [📱 Android Termux Setup & Troubleshooting](#-android-termux-setup--troubleshooting)
 - [🛠️ API Endpoints Reference](#️-api-endpoints-reference)
-- [🔐 Clerk Authentication & Website Sync](#-clerk-authentication--website-sync)
 - [💻 Coding Agents Integration](#-coding-agents-integration)
 - [⚙️ Environment Variables Reference](#️-environment-variables-reference)
 - [🔒 Security & AES-256 Vault](#-security--aes-256-vault)
@@ -41,7 +40,6 @@ Instead of hitting rate limits or managing multiple API schemas, ApiDoct acts as
 - **Intelligent Auto-routing:** Automatically maps incoming prompts to the highest-ranking active provider.
 - **Millisecond Failovers:** Swaps candidate keys transparently when an HTTP 429 (Rate Limit) occurs.
 - **Web Search Engine Integration:** Built-in real-time internet search citations via `/api/search`.
-- **Clerk Authentication Bridge:** Seamlessly syncs user accounts and Pro status between website and gateway engine.
 - **Termux Android Ready:** Fully compatible with ARM Linux, Termux, Windows, Linux, and macOS.
 
 ---
@@ -152,7 +150,7 @@ docker run -d \
 
 ## ☁️ Render (or any host without a disk)
 
-A free Render service loses its database whenever it sleeps, and so everything you change in the dashboard. Keep the access and the provider keys in Render's own secret settings. They are applied at every start and never touch this repository.
+A free Render service loses its database whenever it sleeps, and so everything you change in the dashboard. Either keep an encrypted copy elsewhere (`FREEAPI_DB_BACKUP_*`): it is saved a few seconds after every change and loaded at the start. Or keep the provider keys in Render's own secret settings: they are applied at every start. Neither touches this repository.
 
 1. **Environment → Environment Variables**
 
@@ -162,7 +160,9 @@ A free Render service loses its database whenever it sleeps, and so everything y
    | `UNIFIED_API_KEY` | the key your apps send, at least 32 characters |
    | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | your dashboard login; the password needs at least 12 characters |
    | `FREEAPI_CONFIG_PATH` | `/etc/secrets/apidoct-config.json` |
-   | `CLERK_SECRET_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | only for the sign-in of the Axiom and Velo apps |
+   | `KEYS_WRITE_ONLY` | `true`: provider keys can be added, tested and removed, but no address hands one out |
+   | `MANAGEMENT_TOKEN` | lets another server of yours use the dashboard's API, at least 32 characters |
+   | `FREEAPI_DB_BACKUP_URL`, `FREEAPI_DB_BACKUP_TOKEN`, `FREEAPI_DB_BACKUP_KEY` | keeps an encrypted copy of the database at an address that takes `PUT` and `GET`, and loads it at the start |
 
 2. **Environment → Secret Files**: add `apidoct-config.json` with your provider keys, see [the format](docs/install.md#declarative-startup-config).
 
@@ -190,25 +190,6 @@ npm run dev -w server
 
 > **💡 Termux ARM Troubleshooting Note:**  
 > If `better-sqlite3` fails to compile native C++ binaries on Termux ARM64, ApiDoct automatically catches the platform error and seamlessly falls back to the native `node:sqlite` driver built into Node.js 22.13+. No manual compilation flags needed!
-
----
-
-## 🔐 Clerk Authentication & Website Sync
-
-ApiDoct features a seamless zero-friction bridge between the [ApiDoct Official Website](https://apidoct.netlify.app) and your local gateway server (`http://localhost:3001`):
-
-1. **User Sign In / Sign Up:** When a user logs in via Clerk on the website, `app.js` dispatches a secure session payload to `POST http://localhost:3001/api/premium/clerk-sync` and `POST /api/auth/clerk-user`.
-2. **Live Telemetry Sync:** The website's user profile badge (`#clerk-user-profile`) connects to `GET /api/analytics?range=24h` to display live token usage, request counts, active provider health, and latency console streams directly inside the web UI.
-
-```bash
-# Verify Clerk Sync on Localhost Server
-curl -X POST http://localhost:3001/api/auth/clerk-user \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "user_2x9aB12c",
-    "email": "user@example.com"
-  }'
-```
 
 ---
 
@@ -339,7 +320,8 @@ runAgent();
 | `UNIFIED_API_KEY` | Auto-generated | The key your apps send. Set it when the host loses its database on a restart. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | None | The owner's dashboard account, created at the start while no account exists. |
 | `FREEAPI_CONFIG_PATH` | None | JSON file with provider keys and models, applied at every start. |
-| `AXIOM_ADMIN_KEY` | None | Opens `GET /admin/users` for the header `X-Admin-Key`. Without it the address is closed. |
+| `KEYS_WRITE_ONLY` | `false` | `true` turns off every way to read a provider key back (export, reveal, sync token). |
+| `MANAGEMENT_TOKEN` | None | Bearer token for the dashboard's API, for a server of yours. At least 32 characters. |
 | `APIDOCT_CONTEXT_HANDOFF` | `on_model_switch` | Mode for injecting context recaps on fallback model switches. |
 | `STICKY_SESSION_TTL_MINUTES` | `30` | Minutes to pin multi-turn chat threads to the same provider. |
 
@@ -353,7 +335,7 @@ ApiDoct encrypts all upstream API keys at rest using **AES-256-GCM** authenticat
 
 ## 📜 Acknowledgements & Credits
 
-ApiDoct is an upgraded, independent AI Gateway & Management Suite developed by **Muhammad khan** (`@Muhammadkhan-2008`). It features custom architecture enhancements including 1B+ token quota auto-routing, real-time web search engines, Clerk authentication, live telemetry, and an interactive Chatbot interface.
+ApiDoct is an upgraded, independent AI Gateway & Management Suite developed by **Muhammad khan** (`@Muhammadkhan-2008`). It features custom architecture enhancements including 1B+ token quota auto-routing, real-time web search engines, live telemetry, and an interactive Chatbot interface.
 
 Special acknowledgement to **Tashfeen Ahmed** for early open-source inspiration under the MIT License.
 

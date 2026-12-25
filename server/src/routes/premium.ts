@@ -96,29 +96,6 @@ premiumRouter.post('/sync', async (_req: Request, res: Response) => {
   res.json({ ...statusPayload(), sync });
 });
 
-/** POST /api/premium/clerk-sync — Sync user session and Pro status from website */
-premiumRouter.post('/clerk-sync', async (req: Request, res: Response) => {
-  const { userId, email, isPro, proKey } = req.body || {};
-  if (userId) {
-    setSetting('clerk_user_id', String(userId));
-  }
-  if (email) {
-    setSetting('clerk_user_email', String(email));
-  }
-  if (isPro) {
-    const key = proKey || `APIDOCT-PRO-CLERK-${userId || 'ACTIVE'}`;
-    setSetting(SETTING_LICENSE_KEY, key);
-    setSetting(SETTING_LICENSE_STATUS, JSON.stringify({
-      valid: true,
-      plan: 'pro',
-      status: 'active',
-      expiresAt: null,
-      clerkSynced: true,
-    }));
-  }
-  res.json({ success: true, ...statusPayload() });
-});
-
 /**
  * POST /api/premium/portal — Stripe Billing Portal session for the stored key.
  * This is how an annual subscriber cancels, updates a card, or pulls invoices,

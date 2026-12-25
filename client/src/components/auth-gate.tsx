@@ -90,21 +90,6 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
     }
   }
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      const mountEl = document.getElementById('clerk-signup-mount')
-      if (mountEl && (window as any).Clerk && (window as any).Clerk.mountSignUp) {
-        try {
-          mountEl.innerHTML = ''
-          ;(window as any).Clerk.mountSignUp(mountEl)
-        } catch (err) {
-          console.warn('[Clerk Dashboard] SignUp mount:', err)
-        }
-      }
-    }, 500)
-    return () => clearTimeout(timer)
-  }, [])
-
   if (showForgot && !isSetup) {
     return <ForgotPasswordForm onBack={() => setShowForgot(false)} />
   }
@@ -116,41 +101,10 @@ function AuthForm({ mode, onAuthed }: { mode: 'setup' | 'login'; onAuthed: () =>
         <span className="font-semibold tracking-tight text-sm">ApiDoct</span>
       </div>
       <div className="rounded-3xl border bg-card p-6 shadow-2xl">
-        <h1 className="text-base font-bold flex items-center justify-between">
-          <span>{t('auth.createYourAccount') ?? 'New User Registration'}</span>
-          <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-400 font-extrabold">Clerk Auth Sync</span>
-        </h1>
+        <h1 className="text-base font-bold">{isSetup ? t('auth.createYourAccount') : t('auth.signIn')}</h1>
         <p className="text-xs text-muted-foreground mt-1 mb-4">
-          Register your new account here on Localhost Dashboard. You can log in on the Website with this account.
+          {isSetup ? t('auth.setupDescription') : t('auth.loginDescription')}
         </p>
-
-        <div id="clerk-signup-mount" className="my-2 min-h-[200px] flex flex-col items-center justify-center">
-          <button
-            type="button"
-            onClick={() => {
-              const mountEl = document.getElementById('clerk-signup-mount')
-              if ((window as any).Clerk) {
-                if (mountEl && (window as any).Clerk.mountSignUp) {
-                  mountEl.innerHTML = ''
-                  ;(window as any).Clerk.mountSignUp(mountEl)
-                } else if ((window as any).Clerk.openSignUp) {
-                  ;(window as any).Clerk.openSignUp()
-                }
-              } else {
-                toast.info('Clerk SDK ready. Processing registration...')
-              }
-            }}
-            className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 text-white font-extrabold text-xs shadow-md glow-indigo flex items-center justify-center gap-2"
-          >
-            <svg className="size-4 fill-current" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z"/></svg>
-            Register / Sign Up New Account
-          </button>
-        </div>
-
-        <div className="relative my-3 text-center">
-          <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-border/60" /></div>
-          <span className="relative bg-card px-2 text-[10px] text-muted-foreground uppercase font-bold">Or Local Operator Login</span>
-        </div>
 
         <form onSubmit={submit} className="space-y-3" noValidate>
           <div className="space-y-1.5">

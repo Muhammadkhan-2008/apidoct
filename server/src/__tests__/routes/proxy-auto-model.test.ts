@@ -68,7 +68,7 @@ describe('Virtual "auto" model', () => {
     expect(body.data[0]).toMatchObject({
       id: 'auto',
       object: 'model',
-      owned_by: 'freellmapi',
+      owned_by: 'apidoct',
     });
     // Real catalog models still follow.
     expect(body.data.length).toBeGreaterThan(1);
@@ -90,10 +90,10 @@ describe('Virtual "auto" model', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  // #242: default returns the whole catalog, each entry annotated with whether
+  // #242: ?all=true returns the whole catalog, each entry annotated with whether
   // it's currently usable (connected) and, if not, why.
-  it('returns the whole catalog by default, each tagged with availability (#242)', async () => {
-    const { status, body } = await request(app, 'GET', '/v1/models', undefined, authHeaders());
+  it('returns the whole catalog for ?all=true, each tagged with availability (#242)', async () => {
+    const { status, body } = await request(app, 'GET', '/v1/models?all=true', undefined, authHeaders());
     expect(status).toBe(200);
     expect(body.data[0]).toMatchObject({ id: 'auto', available: true, unavailable_reason: null });
 
@@ -107,7 +107,7 @@ describe('Virtual "auto" model', () => {
     // Every logical model is owned_by freellmapi (unified). Only a groq key is
     // seeded, so at least one model is available (served by groq) and at least
     // one model with no provider key is listed but unavailable.
-    expect(models.every((m: any) => m.owned_by === 'freellmapi')).toBe(true);
+    expect(models.every((m: any) => m.owned_by === 'apidoct')).toBe(true);
     expect(models.some((m: any) => m.available)).toBe(true);
     expect(models.some((m: any) => !m.available && m.unavailable_reason === 'no_key')).toBe(true);
   });
@@ -120,7 +120,7 @@ describe('Virtual "auto" model', () => {
     expect(filteredModels.every((m: any) => m.available === true)).toBe(true);
 
     // The unfiltered list is strictly larger — the keyless models reappear.
-    const all = await request(app, 'GET', '/v1/models', undefined, authHeaders());
+    const all = await request(app, 'GET', '/v1/models?all=true', undefined, authHeaders());
     const allModels = all.body.data.filter((m: any) => m.id !== 'auto');
     expect(allModels.length).toBeGreaterThan(filteredModels.length);
   });
@@ -133,7 +133,7 @@ describe('Virtual "auto" model', () => {
     // disable every provider that serves this logical model (same display_name).
     db.prepare('UPDATE models SET enabled=0 WHERE display_name=?').run(row!.display_name);
     try {
-      const { body } = await request(app, 'GET', '/v1/models', undefined, authHeaders());
+      const { body } = await request(app, 'GET', '/v1/models?all=true', undefined, authHeaders());
       const disabled = body.data.filter((m: any) => m.id !== 'auto' && m.unavailable_reason === 'disabled');
       expect(disabled.length).toBeGreaterThan(0);
       expect(disabled.every((m: any) => m.available === false)).toBe(true);
