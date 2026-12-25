@@ -19,6 +19,7 @@ import * as tombstoneProvenance from '../migrations/20260728_000001_tombstone_pr
 import * as customModelEndpointIdentity from '../migrations/20260729_000001_custom_model_endpoint_identity.js';
 import * as customEndpointHostLabels from '../migrations/20260802_000001_custom_endpoint_host_labels.js';
 import * as partnerModels from '../migrations/20261225_000001_partner_models.js';
+import * as keyLimits from '../migrations/20261225_000002_key_limits.js';
 
 export interface MigrationModule {
   up(db: Db): void;
@@ -50,6 +51,7 @@ export const TOMBSTONE_PROVENANCE_FILENAME = '20260728_000001_tombstone_provenan
 export const CUSTOM_MODEL_ENDPOINT_IDENTITY_FILENAME = '20260729_000001_custom_model_endpoint_identity.ts';
 export const CUSTOM_ENDPOINT_HOST_LABELS_FILENAME = '20260802_000001_custom_endpoint_host_labels.ts';
 export const PARTNER_MODELS_FILENAME = '20261225_000001_partner_models.ts';
+export const KEY_LIMITS_FILENAME = '20261225_000002_key_limits.ts';
 
 export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: LEGACY_BASELINE_FILENAME, module: legacyBaseline },
@@ -72,4 +74,5 @@ export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: CUSTOM_MODEL_ENDPOINT_IDENTITY_FILENAME, module: customModelEndpointIdentity },
   { filename: CUSTOM_ENDPOINT_HOST_LABELS_FILENAME, module: customEndpointHostLabels },
   { filename: PARTNER_MODELS_FILENAME, module: partnerModels },
+  { filename: KEY_LIMITS_FILENAME, module: keyLimits },
 ];

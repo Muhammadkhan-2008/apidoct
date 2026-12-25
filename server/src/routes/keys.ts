@@ -10,7 +10,14 @@ import { parseKeysFromFile, stripJsoncComments, stripTrailingCommas } from '../l
 import { assessProviderUrl } from '../lib/url-guard.js';
 import { verifyCredentials } from '../services/auth.js';
 import { ensureModelInProfiles } from '../services/profile-models.js';
-import { getActiveCooldownsForKeys, clearCooldownsForKey } from '../services/ratelimit.js';
+import {
+  clearCooldownsForKey,
+  getActiveCooldownsForKeys,
+  providerDailyRequestCount,
+  providerDailyTokenCount,
+  providerMinuteRequestCount,
+} from '../services/ratelimit.js';
+import { refuseReadingKeys } from '../middleware/keysWriteOnly.js';
 import { resolveCustomEndpointKey, customEndpointKeyIds, siblingEndpointKeyId, endpointHasCredential } from '../services/custom-endpoint.js';
 import { customModelSeed } from '../services/custom-model-seed.js';
 import { discoverEndpointModels, probeAllModels, ModelDiscoveryError } from '../services/model-discovery.js';
@@ -56,11 +63,16 @@ const addKeySchema = z.object({
   label: z.string().optional(),
 });
 
+// null = the provider's default, 0 = no limit
+const keyLimit = z.number().int().min(0).max(1e12).nullable().optional();
 const updateKeySchema = z.object({
   enabled: z.boolean().optional(),
   label: z.string().optional(),
-}).refine(data => data.enabled !== undefined || data.label !== undefined, {
-  message: 'At least one of enabled or label must be provided',
+  rpmLimit: keyLimit,
+  rpdLimit: keyLimit,
+  tpdLimit: keyLimit,
+}).refine(data => Object.values(data).some(value => value !== undefined), {
+  message: 'At least one of enabled, label, rpmLimit, rpdLimit or tpdLimit must be provided',
 });
 
 const importKeySchema = z.object({
@@ -299,6 +311,12 @@ keysRouter.get('/', (_req: Request, res: Response) => {
       createdAt: row.created_at,
       lastCheckedAt: row.last_checked_at,
       lastHealthError: row.last_health_error ?? null,
+      limits: { rpm: row.rpm_limit, rpd: row.rpd_limit, tpd: row.tpd_limit },
+      usage: {
+        lastMinute: providerMinuteRequestCount(row.platform, row.id),
+        requestsToday: providerDailyRequestCount(row.platform, row.id),
+        tokensToday: providerDailyTokenCount(row.platform, row.id),
+      },
       models: row.platform === 'custom' ? (modelsByEndpoint.get(endpointOf(Number(row.id))) ?? []) : undefined,
       cooldowns: cooldowns.map(c => ({
         modelId: c.modelId,
@@ -336,7 +354,7 @@ keysRouter.delete('/:id/cooldowns', (req: Request, res: Response) => {
 // GET /api/keys/export?format=json|env|csv&healthy=true
 // The response is the raw file download (Content-Type varies by format).
 // Password re-verification via x-reauth-password header is required.
-keysRouter.get('/export', (req: Request, res: Response) => {
+keysRouter.get('/export', refuseReadingKeys, (req: Request, res: Response) => {
   const user = (req as any).user;
   const password = req.headers['x-reauth-password'] as string | undefined;
   if (!password || !verifyCredentials(user.email, password)) {
@@ -443,7 +461,7 @@ keysRouter.get('/export', (req: Request, res: Response) => {
 // a file was the only way to read one back, which is a poor trade for "what is
 // the key on this row again?". Gated exactly like the export it narrows: the
 // session alone is not enough, the password has to be re-entered.
-keysRouter.post('/:id/reveal', (req: Request, res: Response) => {
+keysRouter.post('/:id/reveal', refuseReadingKeys, (req: Request, res: Response) => {
   const user = (req as any).user;
   const password = req.headers['x-reauth-password'] as string | undefined;
   if (!password || !verifyCredentials(user.email, password)) {
@@ -609,12 +627,18 @@ function resolveEndpointRef(ref: { keyId?: number; baseUrl?: string }): CustomEn
     if (!row) {
       throw Object.assign(new Error('keyId not found'), { status: 404 });
     }
-    const effectiveBaseUrl = row.base_url || requestedBaseUrl || (resolveProvider(row.platform as any) as any)?.baseUrl;
+    // A stored key goes to its own provider only. An address from the request
+    // would let whoever sends it read the key on a server of their own.
+    const ownBaseUrl = row.base_url || (resolveProvider(row.platform as any) as any)?.baseUrl;
+    if (ownBaseUrl && requestedBaseUrl && normalizeBaseUrl(ownBaseUrl) !== requestedBaseUrl) {
+      throw Object.assign(new Error('This key belongs to another baseUrl'), { status: 400 });
+    }
+    const effectiveBaseUrl = ownBaseUrl || requestedBaseUrl;
     if (!effectiveBaseUrl) {
       throw Object.assign(new Error('This provider key has no base_url configured'), { status: 400 });
     }
     let storedKey: string | null = null;
-    try {
+    if (ownBaseUrl) try {
       storedKey = decrypt(row.encrypted_key, row.iv, row.auth_tag);
     } catch { /* an undecryptable row still names the endpoint */ }
     return { baseUrl: effectiveBaseUrl, keyId: row.id, storedKey, platform: row.platform };
@@ -1253,9 +1277,9 @@ keysRouter.patch('/:id', (req: Request, res: Response) => {
     return;
   }
 
-  const { enabled, label } = parsed.data;
+  const { enabled, label, rpmLimit, rpdLimit, tpdLimit } = parsed.data;
   const updates: string[] = [];
-  const values: (string | number)[] = [];
+  const values: (string | number | null)[] = [];
 
   if (enabled !== undefined) {
     updates.push('enabled = ?');
@@ -1264,6 +1288,11 @@ keysRouter.patch('/:id', (req: Request, res: Response) => {
   if (label !== undefined) {
     updates.push('label = ?');
     values.push(label);
+  }
+  for (const [column, limit] of [['rpm_limit', rpmLimit], ['rpd_limit', rpdLimit], ['tpd_limit', tpdLimit]] as const) {
+    if (limit === undefined) continue;
+    updates.push(`${column} = ?`);
+    values.push(limit);
   }
 
   values.push(id);

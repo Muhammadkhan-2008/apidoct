@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
+import { refuseReadingKeys } from '../middleware/keysWriteOnly.js';
 import {
   backupVaultForUser,
   restoreVaultForUser,
@@ -33,7 +34,7 @@ syncRouter.get('/vault', (req: Request, res: Response) => {
 });
 
 // POST /api/sync/vault/backup — backup active keys
-syncRouter.post('/vault/backup', (req: Request, res: Response) => {
+syncRouter.post('/vault/backup', refuseReadingKeys, (req: Request, res: Response) => {
   try {
     const email = signedInEmail(req);
 
@@ -65,7 +66,7 @@ syncRouter.post('/vault/restore', (req: Request, res: Response) => {
 });
 
 // POST /api/sync/export-token — generate portable sync token
-syncRouter.post('/export-token', (req: Request, res: Response) => {
+syncRouter.post('/export-token', refuseReadingKeys, (req: Request, res: Response) => {
   try {
     const token = generatePortableSyncToken(signedInEmail(req));
     res.json({ success: true, token });

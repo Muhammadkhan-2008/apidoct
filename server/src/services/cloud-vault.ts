@@ -21,7 +21,9 @@ export interface VaultFileStructure {
   vaults: Record<string, {
     updatedAt: string;
     email: string;
-    payload: string; // Base64 AES-256-GCM encrypted payload
+    payload: string;
+    /** 2: sealed with ENCRYPTION_KEY. Missing: the old format, with a key anyone can derive from the email. */
+    v?: 2;
     iv: string;
     tag: string;
     keyCount: number;
@@ -30,6 +32,12 @@ export interface VaultFileStructure {
 
 function deriveKey(email: string): Buffer {
   return crypto.scryptSync(email.toLowerCase().trim(), 'apidoct-cloud-salt-2026', 32);
+}
+
+function openOldVault(email: string, entry: { payload: string; iv: string; tag: string }): string {
+  const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKey(email), Buffer.from(entry.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(entry.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(entry.payload, 'base64')), decipher.final()]).toString('utf8');
 }
 
 function loadVaultStore(): VaultFileStructure {
@@ -75,12 +83,7 @@ export function backupVaultForUser(email: string): { keyCount: number; updatedAt
     } catch {}
   }
 
-  const derived = deriveKey(email);
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', derived, iv);
-  const jsonStr = JSON.stringify(decryptedKeys);
-  const encrypted = Buffer.concat([cipher.update(jsonStr, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
+  const sealed = encrypt(JSON.stringify(decryptedKeys));
 
   const store = loadVaultStore();
   const key = email.toLowerCase().trim();
@@ -89,9 +92,10 @@ export function backupVaultForUser(email: string): { keyCount: number; updatedAt
   store.vaults[key] = {
     updatedAt,
     email: key,
-    payload: encrypted.toString('base64'),
-    iv: iv.toString('base64'),
-    tag: tag.toString('base64'),
+    v: 2,
+    payload: sealed.encrypted,
+    iv: sealed.iv,
+    tag: sealed.authTag,
     keyCount: decryptedKeys.length,
   };
 
@@ -112,17 +116,8 @@ export function restoreVaultForUser(email: string): { restored: number; skippedD
   }
 
   try {
-    const derived = deriveKey(email);
-    const iv = Buffer.from(entry.iv, 'base64');
-    const tag = Buffer.from(entry.tag, 'base64');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', derived, iv);
-    decipher.setAuthTag(tag);
-    const decryptedBuf = Buffer.concat([
-      decipher.update(Buffer.from(entry.payload, 'base64')),
-      decipher.final(),
-    ]);
-
-    const items = JSON.parse(decryptedBuf.toString('utf8')) as StoredVaultItem[];
+    const text = entry.v === 2 ? decrypt(entry.payload, entry.iv, entry.tag) : openOldVault(email, entry);
+    const items = JSON.parse(text) as StoredVaultItem[];
     const db = getDb();
     const existingRows = db.prepare('SELECT encrypted_key, iv, auth_tag FROM api_keys').all() as any[];
     const existingKeys = new Set<string>();

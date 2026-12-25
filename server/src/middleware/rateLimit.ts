@@ -1,4 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
+import { extractApiToken, isUnifiedKeyValid } from '../routes/proxy.js';
+import { dashboardUser } from './requireAuth.js';
 
 // Per-IP fixed-window rate limiter for the public /v1 proxy (#35, item #6).
 //
@@ -17,6 +19,14 @@ const DEFAULT_RPM = 120;
 // Bound the IP map so a flood of distinct (e.g. spoofed) source addresses can't
 // grow it without limit; expired entries are pruned opportunistically.
 const MAX_TRACKED_IPS = 10_000;
+
+// Behind a host's proxy every caller can have the same address. Callers with a
+// valid key or session count on their own, so a stranger's flood cannot use up
+// their budget.
+function bucketOf(req: Request, isKnown: boolean): string {
+  const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+  return isKnown ? `known:${ip}` : ip;
+}
 
 interface WindowState {
   count: number;
@@ -42,12 +52,12 @@ export function createProxyRateLimiter(rpmLimit?: number) {
     }
 
     const now = Date.now();
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const bucket = bucketOf(req, isUnifiedKeyValid(extractApiToken(req)));
 
-    let state = windows.get(ip);
+    let state = windows.get(bucket);
     if (!state || now >= state.resetAt) {
       state = { count: 0, resetAt: now + WINDOW_MS };
-      windows.set(ip, state);
+      windows.set(bucket, state);
     }
     state.count += 1;
 
@@ -109,12 +119,12 @@ export function createAdminRateLimiter(rpm?: number) {
     }
 
     const now = Date.now();
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const bucket = bucketOf(req, dashboardUser(req) !== null);
 
-    let state = windows.get(ip);
+    let state = windows.get(bucket);
     if (!state || now >= state.resetAt) {
       state = { count: 0, resetAt: now + WINDOW_MS };
-      windows.set(ip, state);
+      windows.set(bucket, state);
     }
     state.count += 1;
 

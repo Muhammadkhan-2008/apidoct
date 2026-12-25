@@ -399,6 +399,19 @@ export function getProviderDailyTokenCap(platform: string): number | null {
   return DEFAULT_PROVIDER_DAILY_TOKEN_CAPS[platform] ?? null;
 }
 
+type KeyLimitColumn = 'rpm_limit' | 'rpd_limit' | 'tpd_limit';
+
+// The owner's own limit for one key (PATCH /api/keys/:id) wins over the
+// provider's default; 0 takes the limit away.
+function keyCap(keyId: number, column: KeyLimitColumn, providerCap: number | null): number | null {
+  const own = withDb(db => {
+    const row = db.prepare(`SELECT ${column} AS cap FROM api_keys WHERE id = ?`).get(keyId) as { cap: number | null } | undefined;
+    return row?.cap ?? null;
+  }) ?? null;
+  if (own === null) return providerCap;
+  return own === 0 ? null : own;
+}
+
 function countPersistedProviderRequests(
   platform: string,
   keyId: number,
@@ -441,7 +454,7 @@ export function providerDailyRequestCount(platform: string, keyId: number, now =
 // False when this provider account+key has hit its shared daily request cap, so
 // the router skips every model on that provider for this key until UTC-ish reset.
 export function canUseProvider(platform: string, keyId: number, now = Date.now()): boolean {
-  const cap = getProviderDailyRequestCap(platform);
+  const cap = keyCap(keyId, 'rpd_limit', getProviderDailyRequestCap(platform));
   if (cap === null) return true;
   const used = providerDailyRequestCount(platform, keyId, now) + provisionalProviderRequests(platform, keyId, now);
   return used < cap;
@@ -465,7 +478,7 @@ export function providerMinuteRequestCount(platform: string, keyId: number, now 
 // budget, so the router skips every model on that provider rather than learning
 // the limit again from a 429 on each one in turn.
 export function canUseProviderMinute(platform: string, keyId: number, now = Date.now()): boolean {
-  const cap = getProviderMinuteRequestCap(platform);
+  const cap = keyCap(keyId, 'rpm_limit', getProviderMinuteRequestCap(platform));
   if (cap === null) return true;
   const used = providerMinuteRequestCount(platform, keyId, now) + provisionalProviderRequests(platform, keyId, now);
   return used < cap;
@@ -515,7 +528,6 @@ function sumPersistedProviderTokens(
   now: number,
 ): number | undefined {
   const dailyCap = getProviderDailyTokenCap(platform);
-  if (dailyCap === null) return 0;
 
   return withDb(db => {
     const rows = db.prepare(`
@@ -531,7 +543,7 @@ function sumPersistedProviderTokens(
     `).all(platform, keyId, now - windowMs) as (ModelQuotaRow & { model_id: string; used: number })[];
 
     return rows.reduce((sum, row) => {
-      const multiplier = platform === 'navy' ? multiplierFromQuotaRow(row, dailyCap) : 1;
+      const multiplier = platform === 'navy' && dailyCap !== null ? multiplierFromQuotaRow(row, dailyCap) : 1;
       return sum + Math.ceil(row.used * multiplier);
     }, 0);
   });
@@ -565,7 +577,7 @@ export function canUseProviderTokens(
   estimatedTokens: number,
   now = Date.now(),
 ): boolean {
-  const cap = getProviderDailyTokenCap(platform);
+  const cap = keyCap(keyId, 'tpd_limit', getProviderDailyTokenCap(platform));
   if (cap === null) return true;
   const used = providerDailyTokenCount(platform, keyId, now)
     + providerBilledTokens(platform, modelId, provisionalProviderTokens(platform, keyId, now));
